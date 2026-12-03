@@ -105,10 +105,13 @@ class TicketCog(commands.Cog):
         with connect_db() as db:
             count=db.execute("SELECT COUNT(*) FROM punishments WHERE guild_id=? AND user_id=?",(guild.id,member.id)).fetchone()[0]
             days=ABUSE_TIMEOUT_DAYS[min(count,len(ABUSE_TIMEOUT_DAYS)-1)]
+        try:
+            await member.timeout(timedelta(days=days),reason=reason)
+        except (discord.Forbidden,discord.HTTPException) as error:
+            await self.log(guild,f"⚠️ Could not timeout {member.mention}; intended duration **{days} days**. Check the bot's Moderate Members permission and role hierarchy. Error: {error}")
+            return None
+        with connect_db() as db:
             db.execute("INSERT INTO punishments(guild_id,user_id,reason,days,issued_by) VALUES(?,?,?,?,?)",(guild.id,member.id,reason,days,issuer.id if issuer else self.bot.user.id))
-        try: await member.timeout(timedelta(days=days),reason=reason)
-        except discord.Forbidden:
-            await self.log(guild,f"⚠️ Could not timeout {member.mention}; intended duration **{days} days**. Check bot permissions and role hierarchy."); return days
         await self.log(guild,f"⏱️ {member.mention} timed out for **{days} day(s)**. Reason: {reason}")
         return days
     async def create_ticket(self,interaction,kind):
@@ -167,7 +170,12 @@ class TicketCog(commands.Cog):
             if match:
                 owner_id = int(match.group(1))
 
-        target=interaction.guild.get_member(owner_id) if owner_id else None
+        target = interaction.guild.get_member(owner_id) if owner_id else None
+        if owner_id and target is None:
+            try:
+                target = await interaction.guild.fetch_member(owner_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                target = None
         if not target:
             await interaction.response.send_message(
                 "I couldn't identify the ticket owner. Check the channel topic and make sure the member is still in the server.",
@@ -184,7 +192,12 @@ class TicketCog(commands.Cog):
         if not isinstance(interaction.user,discord.Member) or not is_staff(interaction.user): await interaction.response.send_message("Only moderators and admins can use this action.",ephemeral=True); return
         if action.value=="punish":
             if not member or not reason: await interaction.response.send_message("Provide a member and reason.",ephemeral=True); return
-            days=await self.apply_timeout(interaction.guild,member,interaction.user,reason); await interaction.response.send_message(f"{member.mention} received a {days}-day timeout (check logs if Discord rejected it).",ephemeral=True); return
+            days=await self.apply_timeout(interaction.guild,member,interaction.user,reason)
+            if days is None:
+                await interaction.response.send_message("Discord rejected the timeout. Check the bot's Moderate Members permission and role hierarchy; this failed attempt was not added to the escalation history.",ephemeral=True)
+            else:
+                await interaction.response.send_message(f"{member.mention} received a {days}-day timeout.",ephemeral=True)
+            return
         if not member: await interaction.response.send_message("Choose a member.",ephemeral=True); return
         with connect_db() as db:
             tickets=db.execute("SELECT ticket_type,number,status,created_at FROM tickets WHERE guild_id=? AND user_id=? ORDER BY created_at DESC LIMIT 8",(interaction.guild_id,member.id)).fetchall()
@@ -215,8 +228,12 @@ class AbuseConfirmView(discord.ui.View):
     @discord.ui.button(label="Confirm abuse and timeout",style=discord.ButtonStyle.danger)
     async def confirm(self,interaction,button):
         if not isinstance(interaction.user,discord.Member) or not is_staff(interaction.user): await interaction.response.send_message("Only moderators and admins can confirm abuse.",ephemeral=True); return
+        await interaction.response.defer(ephemeral=True)
         with connect_db() as db: db.execute("INSERT INTO abuse_events(guild_id,user_id,event_type,details) VALUES(?,?,?,?)",(interaction.guild_id,self.target.id,"confirmed_abuse",f"Confirmed by {interaction.user.id}"))
         days=await self.cog.apply_timeout(interaction.guild,self.target,interaction.user,"Confirmed ticket abuse")
-        await interaction.response.edit_message(content=f"Confirmed. {self.target.mention} received a {days}-day timeout.",view=None)
+        if days is None:
+            await interaction.edit_original_response(content="Abuse was recorded, but Discord rejected the timeout. Check the bot's Moderate Members permission and role hierarchy. This failed attempt did not advance the escalation.",view=None)
+        else:
+            await interaction.edit_original_response(content=f"Confirmed. {self.target.mention} received a {days}-day timeout.",view=None)
 
 async def setup(bot:commands.Bot): await bot.add_cog(TicketCog(bot))
