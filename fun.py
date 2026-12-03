@@ -1,20 +1,23 @@
 """Serie's lightweight fun commands: anonymous send and time capsules.
 
-Requires only discord.py.  Load this extension from bot.py with:
+Requires only discord.py.
+
+Load from bot.py with:
     await bot.load_extension("fun")
 
-Time-capsule database location:
-    SERIE_DB_PATH environment variable, if set; otherwise fun.db beside this file.
+Railway persistence:
+    Mount a Railway Volume at /data and set:
+        SERIE_DB_PATH=/data/fun.db
 
-For Railway, mount a persistent volume (for example at /data) and set:
-    SERIE_DB_PATH=/data/fun.db
+The database stores pending time capsules and their creator IDs. Do not put the
+ database on an ephemeral filesystem if capsules must survive redeployments.
 """
 
 from __future__ import annotations
 
 import os
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -44,7 +47,7 @@ def _connect() -> sqlite3.Connection:
 
 
 def _initialize_database() -> None:
-    """Create the time-capsule table without touching existing bot databases."""
+    """Create the table and safely migrate databases made by earlier versions."""
     with _connect() as connection:
         connection.execute(
             """
@@ -52,6 +55,7 @@ def _initialize_database() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 guild_id INTEGER NOT NULL,
                 channel_id INTEGER NOT NULL,
+                creator_id INTEGER,
                 message TEXT NOT NULL,
                 deliver_at REAL NOT NULL,
                 status TEXT NOT NULL DEFAULT 'pending',
@@ -59,6 +63,20 @@ def _initialize_database() -> None:
             )
             """
         )
+
+        # Earlier versions did not store creator_id. Add it without deleting
+        # or recreating the existing database.
+        columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(time_capsules)"
+            ).fetchall()
+        }
+        if "creator_id" not in columns:
+            connection.execute(
+                "ALTER TABLE time_capsules ADD COLUMN creator_id INTEGER"
+            )
+
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_time_capsules_due "
             "ON time_capsules(status, deliver_at)"
@@ -89,7 +107,7 @@ def _parse_delivery_datetime(date_text: str, time_text: str) -> datetime:
 
 
 def _normalize_message_content(content: str) -> str:
-    """Normalize literal \n markers into line breaks for slash-command input."""
+    """Convert literal backslash-n markers into line breaks."""
     return content.replace("\\n", "\n").strip()
 
 
@@ -108,6 +126,29 @@ async def _resolve_text_channel(
     if isinstance(channel, discord.TextChannel) and channel.guild.id == guild.id:
         return channel
     return None
+
+
+def _member_can_send(
+    channel: discord.TextChannel,
+    member: discord.Member,
+) -> bool:
+    """Check the invoking member's effective channel permission.
+
+    This is deliberately independent of the bot's permissions. Even if Serie
+    has Administrator, it must not be used to bypass a member's channel access.
+    """
+    return channel.permissions_for(member).send_messages
+
+
+def _bot_can_send(
+    channel: discord.TextChannel,
+    guild: discord.Guild,
+) -> bool:
+    """Check that Serie itself can actually send in the destination."""
+    bot_member = guild.me
+    if bot_member is None:
+        return False
+    return channel.permissions_for(bot_member).send_messages
 
 
 class Fun(commands.Cog):
@@ -136,9 +177,12 @@ class Fun(commands.Cog):
     ) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         guild = interaction.guild
-        if guild is None:
+        member = interaction.user
+
+        if guild is None or not isinstance(member, discord.Member):
             await interaction.followup.send(
-                "This command can only be used in the server.", ephemeral=True
+                "This command can only be used by a server member.",
+                ephemeral=True,
             )
             return
 
@@ -150,8 +194,15 @@ class Fun(commands.Cog):
             )
             return
 
-        permissions = channel.permissions_for(guild.me)
-        if not permissions.send_messages:
+        # Critical security check: check the member, not just the bot.
+        if not _member_can_send(channel, member):
+            await interaction.followup.send(
+                "❌ You don't have permission to send messages in that channel.",
+                ephemeral=True,
+            )
+            return
+
+        if not _bot_can_send(channel, guild):
             await interaction.followup.send(
                 "I don't have permission to send messages in that channel.",
                 ephemeral=True,
@@ -168,7 +219,8 @@ class Fun(commands.Cog):
             )
         except discord.Forbidden:
             await interaction.followup.send(
-                "I don't have permission to send a message there.", ephemeral=True
+                "I don't have permission to send a message there.",
+                ephemeral=True,
             )
             return
         except discord.HTTPException as error:
@@ -180,7 +232,8 @@ class Fun(commands.Cog):
             return
 
         await interaction.followup.send(
-            f"Your message was sent to {channel.mention}.", ephemeral=True
+            f"Your message was sent to {channel.mention}.",
+            ephemeral=True,
         )
 
     async def save_time_capsule(
@@ -192,9 +245,12 @@ class Fun(commands.Cog):
     ) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         guild = interaction.guild
-        if guild is None:
+        member = interaction.user
+
+        if guild is None or not isinstance(member, discord.Member):
             await interaction.followup.send(
-                "This command can only be used in the server.", ephemeral=True
+                "This command can only be used by a server member.",
+                ephemeral=True,
             )
             return
 
@@ -206,7 +262,15 @@ class Fun(commands.Cog):
             )
             return
 
-        if not channel.permissions_for(guild.me).send_messages:
+        # Check both the creator's permission and Serie's own ability to deliver.
+        if not _member_can_send(channel, member):
+            await interaction.followup.send(
+                "❌ You don't have permission to send messages in that channel.",
+                ephemeral=True,
+            )
+            return
+
+        if not _bot_can_send(channel, guild):
             await interaction.followup.send(
                 "I don't have permission to send messages in that channel.",
                 ephemeral=True,
@@ -221,12 +285,14 @@ class Fun(commands.Cog):
                 connection.execute(
                     """
                     INSERT INTO time_capsules (
-                        guild_id, channel_id, message, deliver_at, status, created_at
-                    ) VALUES (?, ?, ?, ?, 'pending', ?)
+                        guild_id, channel_id, creator_id, message,
+                        deliver_at, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, 'pending', ?)
                     """,
                     (
                         guild.id,
                         channel.id,
+                        member.id,
                         message,
                         delivery_timestamp,
                         created_timestamp,
@@ -273,7 +339,8 @@ class Fun(commands.Cog):
         message = _normalize_message_content(content)
         if not message:
             await interaction.response.send_message(
-                "Please provide a message to send.", ephemeral=True
+                "Please provide a message to send.",
+                ephemeral=True,
             )
             return
         if len(message) > MESSAGE_LIMIT:
@@ -283,14 +350,19 @@ class Fun(commands.Cog):
             )
             return
 
-        destination_id = channel.id if channel is not None else interaction.channel_id
+        destination_id = (
+            channel.id if channel is not None else interaction.channel_id
+        )
         if destination_id is None:
             await interaction.response.send_message(
-                "I couldn't determine the destination channel.", ephemeral=True
+                "I couldn't determine the destination channel.",
+                ephemeral=True,
             )
             return
 
-        await self.publish_anonymous_message(interaction, destination_id, message)
+        await self.publish_anonymous_message(
+            interaction, destination_id, message
+        )
 
     @app_commands.command(
         name="timecapsule",
@@ -321,7 +393,8 @@ class Fun(commands.Cog):
         message = _normalize_message_content(content)
         if not message:
             await interaction.response.send_message(
-                "Please provide a message for the time capsule.", ephemeral=True
+                "Please provide a message for the time capsule.",
+                ephemeral=True,
             )
             return
         if len(message) > MESSAGE_LIMIT:
@@ -334,7 +407,10 @@ class Fun(commands.Cog):
         try:
             delivery_at = _parse_delivery_datetime(date, time)
         except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
+            await interaction.response.send_message(
+                str(error),
+                ephemeral=True,
+            )
             return
 
         if delivery_at <= datetime.now(LOCAL_TIMEZONE):
@@ -344,10 +420,13 @@ class Fun(commands.Cog):
             )
             return
 
-        destination_id = channel.id if channel is not None else interaction.channel_id
+        destination_id = (
+            channel.id if channel is not None else interaction.channel_id
+        )
         if destination_id is None:
             await interaction.response.send_message(
-                "I couldn't determine the destination channel.", ephemeral=True
+                "I couldn't determine the destination channel.",
+                ephemeral=True,
             )
             return
 
@@ -364,7 +443,7 @@ class Fun(commands.Cog):
             with _connect() as connection:
                 due_capsules = connection.execute(
                     """
-                    SELECT id, guild_id, channel_id, message
+                    SELECT id, guild_id, channel_id, creator_id, message
                     FROM time_capsules
                     WHERE status = 'pending' AND deliver_at <= ?
                     ORDER BY deliver_at ASC
@@ -377,18 +456,72 @@ class Fun(commands.Cog):
             return
 
         for capsule in due_capsules:
+            capsule_id = int(capsule["id"])
             guild = self.bot.get_guild(int(capsule["guild_id"]))
             if guild is None:
-                # Keep it pending; the guild may become available after reconnect.
+                # Keep pending; the guild may become available after reconnect.
                 continue
 
             channel = await _resolve_text_channel(
                 self.bot, guild, int(capsule["channel_id"])
             )
             if channel is None:
-                _set_capsule_status(int(capsule["id"]), "failed")
+                _set_capsule_status(capsule_id, "failed")
                 print(
-                    f"Serie time capsule {capsule['id']} failed: destination channel unavailable."
+                    f"Serie time capsule {capsule_id} failed: destination channel unavailable."
+                )
+                continue
+
+            creator_id = capsule["creator_id"]
+            if creator_id is None:
+                # Legacy rows lack a creator ID, so permission cannot be
+                # verified safely. Fail closed rather than bypass permissions.
+                _set_capsule_status(capsule_id, "failed")
+                print(
+                    f"Serie time capsule {capsule_id} failed: creator ID missing "
+                    "(legacy capsule; permission cannot be verified)."
+                )
+                continue
+
+            try:
+                creator = guild.get_member(int(creator_id))
+                if creator is None:
+                    creator = await guild.fetch_member(int(creator_id))
+            except discord.NotFound:
+                _set_capsule_status(capsule_id, "failed")
+                print(
+                    f"Serie time capsule {capsule_id} failed: creator is no longer in the server."
+                )
+                continue
+            except discord.Forbidden:
+                # Cannot verify the creator's current permissions. Fail closed.
+                _set_capsule_status(capsule_id, "failed")
+                print(
+                    f"Serie time capsule {capsule_id} failed: cannot verify creator membership."
+                )
+                continue
+            except discord.HTTPException as error:
+                # Temporary API failure: leave pending and retry next cycle.
+                print(
+                    f"Serie time capsule {capsule_id} will be retried; "
+                    f"could not fetch creator: {error}"
+                )
+                continue
+
+            # Re-check the creator's CURRENT channel permission at delivery.
+            if not _member_can_send(channel, creator):
+                _set_capsule_status(capsule_id, "failed")
+                print(
+                    f"Serie time capsule {capsule_id} failed: creator no longer "
+                    "has permission to send in the destination channel."
+                )
+                continue
+
+            # Also ensure Serie itself can deliver the message at that time.
+            if not _bot_can_send(channel, guild):
+                print(
+                    f"Serie time capsule {capsule_id} will be retried: "
+                    "Serie currently lacks send permission."
                 )
                 continue
 
@@ -399,18 +532,21 @@ class Fun(commands.Cog):
                     suppress_embeds=False,
                 )
             except discord.Forbidden:
-                _set_capsule_status(int(capsule["id"]), "failed")
+                # Bot permissions may have changed after the permission check.
                 print(
-                    f"Serie time capsule {capsule['id']} failed: missing send permission."
+                    f"Serie time capsule {capsule_id} will be retried: "
+                    "Discord denied Serie's send request."
                 )
             except discord.NotFound:
-                _set_capsule_status(int(capsule["id"]), "failed")
+                _set_capsule_status(capsule_id, "failed")
             except discord.HTTPException as error:
                 # Leave pending so a temporary Discord/API failure is retried.
-                print(f"Serie time capsule {capsule['id']} will be retried: {error}")
+                print(
+                    f"Serie time capsule {capsule_id} will be retried: {error}"
+                )
             else:
-                _set_capsule_status(int(capsule["id"]), "sent")
-                print(f"Serie delivered time capsule {capsule['id']}.")
+                _set_capsule_status(capsule_id, "sent")
+                print(f"Serie delivered time capsule {capsule_id}.")
 
     @time_capsule_scheduler.before_loop
     async def before_time_capsule_scheduler(self) -> None:
