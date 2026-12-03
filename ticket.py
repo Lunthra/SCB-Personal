@@ -57,7 +57,7 @@ def make_panel_embed():
 
 class TicketTypeSelect(discord.ui.Select):
     def __init__(self):
-        super().__init__(placeholder="Choose a ticket type...",min_values=1,max_values=1,options=[discord.SelectOption(label="Suggestion",value="suggestion",emoji="💡",description="Share an idea for the community"),discord.SelectOption(label="Report",value="report",emoji="🚩",description="Privately report a member or incident")],custom_id="tickets:type-select:v1")
+        super().__init__(placeholder="Choose a ticket type...",min_values=1,max_values=1,options=[discord.SelectOption(label="Suggestion",value="suggestion",emoji="💡",description="Share an idea for the community"),discord.SelectOption(label="Report",value="report",emoji="🚩",description="Privately report a member or incident")],custom_id="tickets:type-select:v1",row=0)
     async def callback(self, interaction):
         cog=interaction.client.get_cog("TicketCog")
         if cog: await cog.create_ticket(interaction,self.values[0])
@@ -67,8 +67,7 @@ class TicketPanelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
         self.add_item(TicketTypeSelect())
-        self.children.sort(key=lambda item: 0 if isinstance(item, TicketTypeSelect) else 1)
-    @discord.ui.button(label="My Tickets",style=discord.ButtonStyle.secondary,emoji="🎫",custom_id="tickets:my-tickets:v1")
+    @discord.ui.button(label="My Tickets",style=discord.ButtonStyle.secondary,emoji="🎫",custom_id="tickets:my-tickets:v1",row=1)
     async def my_tickets(self, interaction, button):
         with connect_db() as db:
             rows=db.execute("SELECT ticket_type,number,channel_id FROM tickets WHERE guild_id=? AND user_id=? AND status='open' ORDER BY ticket_type",(interaction.guild_id,interaction.user.id)).fetchall()
@@ -182,10 +181,10 @@ class TicketCog(commands.Cog):
             with connect_db() as db: db.execute("INSERT INTO settings VALUES(?,?,?) ON CONFLICT(guild_id) DO UPDATE SET panel_channel_id=excluded.panel_channel_id,log_channel_id=excluded.log_channel_id",(guild.id,panel.id,logs.id))
             async for msg in panel.history(limit=50):
                 if msg.author.id==self.bot.user.id and msg.embeds and (msg.embeds[0].title or "").startswith(("✨ SECRET CULT OF BAKCHODS", "🏴‍☠️ SCB TICKETS")):
-                    await msg.edit(embed=make_panel_embed(),view=TicketPanelView(),attachments=[discord.File(PANEL_IMAGE_PATH,name="ticket_banner.png")])
+                    await msg.edit(embed=make_panel_embed(),view=TicketPanelView(),attachments=[discord.File(PANEL_IMAGE_PATH,filename="ticket_banner.png")])
                     break
             else:
-                await panel.send(embed=make_panel_embed(),view=TicketPanelView(),file=discord.File(PANEL_IMAGE_PATH,name="ticket_banner.png"))
+                await panel.send(embed=make_panel_embed(),view=TicketPanelView(),file=discord.File(PANEL_IMAGE_PATH,filename="ticket_banner.png"))
         except discord.Forbidden: await interaction.response.send_message("I need Manage Channels, Send Messages, Embed Links, and Read Message History.",ephemeral=True); return
         await interaction.response.send_message(f"Ticket panel ready in {panel.mention}; logs go to {logs.mention}.",ephemeral=True)
 
