@@ -149,9 +149,31 @@ class TicketCog(commands.Cog):
         try: await interaction.channel.delete(reason=f"Ticket closed by {interaction.user} ({interaction.user.id})")
         except discord.HTTPException: pass
     async def confirm_abuse(self,interaction):
-        with connect_db() as db: row=db.execute("SELECT user_id FROM tickets WHERE channel_id=? AND status='open'",(interaction.channel_id,)).fetchone()
-        target=interaction.guild.get_member(row[0]) if row else None
-        if not target: await interaction.response.send_message("This is not an open ticket or owner left the server.",ephemeral=True); return
+        with connect_db() as db:
+            row=db.execute("SELECT user_id FROM tickets WHERE channel_id=? AND status='open'",(interaction.channel_id,)).fetchone()
+
+        owner_id = row["user_id"] if row else None
+        channel = interaction.channel
+        if (
+            owner_id is None
+            and isinstance(channel, discord.TextChannel)
+            and channel.category_id == TICKET_CATEGORY_ID
+            and channel.topic
+        ):
+            # Railway's local filesystem may reset SQLite on redeploy.
+            # Ticket channels keep their owner ID in the topic so staff
+            # controls can still work if that database row is missing.
+            match = re.search(r"owner\s+(\d+)", channel.topic, re.IGNORECASE)
+            if match:
+                owner_id = int(match.group(1))
+
+        target=interaction.guild.get_member(owner_id) if owner_id else None
+        if not target:
+            await interaction.response.send_message(
+                "I couldn't identify the ticket owner. Check the channel topic and make sure the member is still in the server.",
+                ephemeral=True,
+            )
+            return
         await interaction.response.send_message(f"Confirm a timeout for {target.mention}? Duration progresses 1, 3, 7, 14, then 28 days.",view=AbuseConfirmView(self,target),ephemeral=True)
     @app_commands.command(name="ticket",description="Ticket administration")
     @app_commands.guild_only()
