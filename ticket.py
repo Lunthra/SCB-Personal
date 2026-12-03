@@ -12,6 +12,7 @@ LOG_CATEGORY_ID = 1487398630582390929
 MODERATOR_ROLE_ID = 1498339968500629585
 ADMIN_ROLE_IDS = {1470729054477881387, 1511871269786751056}
 DB_PATH = Path(__file__).resolve().with_name("ticket.db")
+PANEL_IMAGE_PATH = Path(__file__).resolve().with_name("ticket_banner.png")
 ABUSE_TIMEOUT_DAYS = (1, 3, 7, 14, 28)
 
 def connect_db():
@@ -39,13 +40,24 @@ def is_staff(member: discord.Member) -> bool:
     return member.guild_permissions.administrator or any(r.id == MODERATOR_ROLE_ID or r.id in ADMIN_ROLE_IDS for r in member.roles)
 
 def make_panel_embed():
-    e=discord.Embed(title="✨ SECRET CULT OF BAKCHODS\n\nSUPPORT TICKETS",description="Need assistance from our staff team? Choose a topic below to open a private ticket.\n\n**CHOOSE A TOPIC**\n\n💡 **Suggestion**\nShare ideas to improve our community.\n\n🚩 **Report**\nPrivately report a member or incident.\n\nChoose what your ticket is about...",color=discord.Color.blurple())
-    e.set_footer(text="Your tickets are private to you and the staff team.")
+    e = discord.Embed(
+        title="🏴‍☠️ SCB TICKETS",
+        description=(
+            "**Need help or have something to share?**\n"
+            "Open a private ticket and the moderators will follow up.\n\n"
+            "💡 **Suggestion** — Share an idea to improve the community.\n"
+            "🚩 **Report** — Privately report a member or incident.\n\n"
+            "**Choose an option below to get started.**"
+        ),
+        color=discord.Color.from_rgb(116, 79, 220),
+    )
+    e.set_image(url="attachment://ticket_banner.png")
+    e.set_footer(text="Your tickets are private to you and the moderators.")
     return e
 
 class TicketTypeSelect(discord.ui.Select):
     def __init__(self):
-        super().__init__(placeholder="Choose what your ticket is about...",min_values=1,max_values=1,options=[discord.SelectOption(label="Suggestion",value="suggestion",emoji="💡",description="Share an idea for the community"),discord.SelectOption(label="Report",value="report",emoji="🚩",description="Privately report a member or incident")],custom_id="tickets:type-select:v1")
+        super().__init__(placeholder="Choose a ticket type...",min_values=1,max_values=1,options=[discord.SelectOption(label="Suggestion",value="suggestion",emoji="💡",description="Share an idea for the community"),discord.SelectOption(label="Report",value="report",emoji="🚩",description="Privately report a member or incident")],custom_id="tickets:type-select:v1")
     async def callback(self, interaction):
         cog=interaction.client.get_cog("TicketCog")
         if cog: await cog.create_ticket(interaction,self.values[0])
@@ -53,7 +65,9 @@ class TicketTypeSelect(discord.ui.Select):
 
 class TicketPanelView(discord.ui.View):
     def __init__(self):
-        super().__init__(timeout=None); self.add_item(TicketTypeSelect())
+        super().__init__(timeout=None)
+        self.add_item(TicketTypeSelect())
+        self.children.sort(key=lambda item: 0 if isinstance(item, TicketTypeSelect) else 1)
     @discord.ui.button(label="My Tickets",style=discord.ButtonStyle.secondary,emoji="🎫",custom_id="tickets:my-tickets:v1")
     async def my_tickets(self, interaction, button):
         with connect_db() as db:
@@ -123,7 +137,7 @@ class TicketCog(commands.Cog):
             report=kind=="report"
             embed=discord.Embed(title="🚩 Report Ticket" if report else "💡 Suggestion Ticket",description=(f"Hello {member.mention}. Describe the incident and include any relevant evidence. This channel is private to you and staff." if report else f"Hello {member.mention}! Share your suggestion below. Staff will review it soon."),color=discord.Color.orange() if report else discord.Color.green())
             embed.add_field(name="Ticket",value=f"{kind.title()} #{number:03d}",inline=True); embed.add_field(name="Opened by",value=member.mention,inline=True)
-            await channel.send(content=member.mention,embed=embed,view=TicketActionsView(),allowed_mentions=discord.AllowedMentions(users=[member]))
+            await channel.send(content=f"{member.mention} <@&{MODERATOR_ROLE_ID}>",embed=embed,view=TicketActionsView(),allowed_mentions=discord.AllowedMentions(users=[member],roles=[discord.Object(id=MODERATOR_ROLE_ID)]))
             await interaction.response.send_message(f"Your {kind} ticket is ready: {channel.mention}",ephemeral=True); await self.log(guild,f"📩 {member.mention} opened **{kind.title()} #{number:03d}**: {channel.mention}")
     async def close_ticket(self,interaction):
         if not isinstance(interaction.user,discord.Member) or not is_staff(interaction.user): await interaction.response.send_message("Only moderators and admins can close tickets.",ephemeral=True); return
@@ -167,8 +181,11 @@ class TicketCog(commands.Cog):
             logs=discord.utils.get(lc.text_channels,name="ticket-logs") or await guild.create_text_channel("ticket-logs",category=lc,reason="Ticket setup")
             with connect_db() as db: db.execute("INSERT INTO settings VALUES(?,?,?) ON CONFLICT(guild_id) DO UPDATE SET panel_channel_id=excluded.panel_channel_id,log_channel_id=excluded.log_channel_id",(guild.id,panel.id,logs.id))
             async for msg in panel.history(limit=50):
-                if msg.author.id==self.bot.user.id and msg.embeds and msg.embeds[0].title=="✨ SECRET CULT OF BAKCHODS\n\nSUPPORT TICKETS": await msg.edit(embed=make_panel_embed(),view=TicketPanelView()); break
-            else: await panel.send(embed=make_panel_embed(),view=TicketPanelView())
+                if msg.author.id==self.bot.user.id and msg.embeds and (msg.embeds[0].title or "").startswith(("✨ SECRET CULT OF BAKCHODS", "🏴‍☠️ SCB TICKETS")):
+                    await msg.edit(embed=make_panel_embed(),view=TicketPanelView(),attachments=[discord.File(PANEL_IMAGE_PATH,name="ticket_banner.png")])
+                    break
+            else:
+                await panel.send(embed=make_panel_embed(),view=TicketPanelView(),file=discord.File(PANEL_IMAGE_PATH,name="ticket_banner.png"))
         except discord.Forbidden: await interaction.response.send_message("I need Manage Channels, Send Messages, Embed Links, and Read Message History.",ephemeral=True); return
         await interaction.response.send_message(f"Ticket panel ready in {panel.mention}; logs go to {logs.mention}.",ephemeral=True)
 
