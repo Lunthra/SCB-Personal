@@ -88,6 +88,11 @@ def _parse_delivery_datetime(date_text: str, time_text: str) -> datetime:
     return naive.replace(tzinfo=LOCAL_TIMEZONE)
 
 
+def _normalize_message_content(content: str) -> str:
+    """Normalize literal \n markers into line breaks for slash-command input."""
+    return content.replace("\\n", "\n").strip()
+
+
 async def _resolve_text_channel(
     bot: commands.Bot,
     guild: discord.Guild,
@@ -103,95 +108,6 @@ async def _resolve_text_channel(
     if isinstance(channel, discord.TextChannel) and channel.guild.id == guild.id:
         return channel
     return None
-
-
-class MessageModal(discord.ui.Modal):
-    """Private multiline composer used by /send and /timecapsule."""
-
-    def __init__(
-        self,
-        *,
-        cog: "Fun",
-        mode: str,
-        destination_channel_id: int,
-        delivery_at: Optional[datetime] = None,
-    ) -> None:
-        title = "Send anonymously" if mode == "send" else "Create a time capsule"
-        super().__init__(title=title, timeout=300)
-        self.cog = cog
-        self.mode = mode
-        self.destination_channel_id = destination_channel_id
-        self.delivery_at = delivery_at
-
-        self.message_input = discord.ui.TextInput(
-            label="Message",
-            placeholder="Write your message here...",
-            style=discord.TextStyle.paragraph,
-            required=True,
-            min_length=1,
-            max_length=MESSAGE_LIMIT,
-        )
-        self.add_item(self.message_input)
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        message = str(self.message_input.value).strip()
-
-        if not message:
-            await interaction.response.send_message(
-                "Please enter a message first.", ephemeral=True
-            )
-            return
-
-        if len(message) > MESSAGE_LIMIT:
-            await interaction.response.send_message(
-                f"Discord messages can contain at most {MESSAGE_LIMIT} characters.",
-                ephemeral=True,
-            )
-            return
-
-        if self.mode == "send":
-            await self.cog.publish_anonymous_message(
-                interaction,
-                self.destination_channel_id,
-                message,
-            )
-            return
-
-        if self.delivery_at is None:
-            await interaction.response.send_message(
-                "The delivery time was not set. Please run the command again.",
-                ephemeral=True,
-            )
-            return
-
-        # Re-check at submission time; the user may have spent several minutes
-        # writing the message after opening the modal.
-        now = datetime.now(LOCAL_TIMEZONE)
-        if self.delivery_at <= now:
-            await interaction.response.send_message(
-                "That delivery time has already passed. Please choose a future time.",
-                ephemeral=True,
-            )
-            return
-
-        await self.cog.save_time_capsule(
-            interaction,
-            self.destination_channel_id,
-            message,
-            self.delivery_at,
-        )
-
-    async def on_error(
-        self,
-        interaction: discord.Interaction,
-        error: Exception,
-    ) -> None:
-        print(f"Serie message modal error: {error!r}")
-        if not interaction.response.is_done():
-            await interaction.response.send_message(
-                "Something went wrong while processing your message. Please try again.",
-                ephemeral=True,
-            )
 
 
 class Fun(commands.Cog):
@@ -338,16 +254,31 @@ class Fun(commands.Cog):
     )
     @app_commands.guild_only()
     @app_commands.describe(
-        channel="Where Serie should send the message. Defaults to this channel."
+        content="Message to send. Use \\n for a line break.",
+        channel="Where Serie should send the message. Defaults to this channel.",
     )
     async def send(
         self,
         interaction: discord.Interaction,
+        content: app_commands.Range[str, 1, MESSAGE_LIMIT],
         channel: Optional[discord.TextChannel] = None,
     ) -> None:
         if not self._valid_guild(interaction):
             await interaction.response.send_message(
                 "This command is only available in the configured server.",
+                ephemeral=True,
+            )
+            return
+
+        message = _normalize_message_content(content)
+        if not message:
+            await interaction.response.send_message(
+                "Please provide a message to send.", ephemeral=True
+            )
+            return
+        if len(message) > MESSAGE_LIMIT:
+            await interaction.response.send_message(
+                f"Discord messages can contain at most {MESSAGE_LIMIT} characters.",
                 ephemeral=True,
             )
             return
@@ -359,20 +290,15 @@ class Fun(commands.Cog):
             )
             return
 
-        await interaction.response.send_modal(
-            MessageModal(
-                cog=self,
-                mode="send",
-                destination_channel_id=destination_id,
-            )
-        )
+        await self.publish_anonymous_message(interaction, destination_id, message)
 
     @app_commands.command(
         name="timecapsule",
-        description="Seal a message for Serie to deliver in the future.",
+        description="Schedule a message for Serie to deliver in the future.",
     )
     @app_commands.guild_only()
     @app_commands.describe(
+        content="Message to deliver. Use \\n for a line break.",
         date="Delivery date in YYYY-MM-DD format (India time).",
         time="Delivery time in 24-hour HH:MM format (India time).",
         channel="Where Serie should deliver it. Defaults to this channel.",
@@ -380,6 +306,7 @@ class Fun(commands.Cog):
     async def timecapsule(
         self,
         interaction: discord.Interaction,
+        content: app_commands.Range[str, 1, MESSAGE_LIMIT],
         date: str,
         time: str,
         channel: Optional[discord.TextChannel] = None,
@@ -387,6 +314,19 @@ class Fun(commands.Cog):
         if not self._valid_guild(interaction):
             await interaction.response.send_message(
                 "This command is only available in the configured server.",
+                ephemeral=True,
+            )
+            return
+
+        message = _normalize_message_content(content)
+        if not message:
+            await interaction.response.send_message(
+                "Please provide a message for the time capsule.", ephemeral=True
+            )
+            return
+        if len(message) > MESSAGE_LIMIT:
+            await interaction.response.send_message(
+                f"Discord messages can contain at most {MESSAGE_LIMIT} characters.",
                 ephemeral=True,
             )
             return
@@ -411,13 +351,8 @@ class Fun(commands.Cog):
             )
             return
 
-        await interaction.response.send_modal(
-            MessageModal(
-                cog=self,
-                mode="timecapsule",
-                destination_channel_id=destination_id,
-                delivery_at=delivery_at,
-            )
+        await self.save_time_capsule(
+            interaction, destination_id, message, delivery_at
         )
 
     @tasks.loop(seconds=SCHEDULER_INTERVAL_SECONDS)
