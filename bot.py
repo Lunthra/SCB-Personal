@@ -173,6 +173,7 @@ bot = commands.Bot(
 
 @bot.event
 async def setup_hook():
+    await bot.load_extension("ticket")
 
     guild = discord.Object(id=GUILD_ID)
 
