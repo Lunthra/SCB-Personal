@@ -21,6 +21,7 @@ inside content to create line breaks in the published message.
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +36,47 @@ from discord.ext import commands, tasks
 GUILD_ID = 1459779308884197588
 LOCAL_TIMEZONE = ZoneInfo("Asia/Kolkata")
 MESSAGE_LIMIT = 2000
+
+
+_ROLE_MENTION_RE = re.compile(r"<@&(\d+)>")
+
+
+def _allowed_mentions_for(
+    member: discord.Member,
+    channel,
+    message: str,
+) -> discord.AllowedMentions:
+    """Allow user pings and only role pings the member may actually use.
+
+    @everyone and @here are always disabled. A role can ping if it is
+    mentionable, or if the sender has the effective Mention @everyone,
+    @here, and All Roles permission in the destination channel.
+    """
+    channel_permissions = channel.permissions_for(member)
+    can_mention_all_roles = channel_permissions.mention_everyone
+
+    allowed_roles = []
+    seen_role_ids = set()
+
+    for match in _ROLE_MENTION_RE.finditer(message):
+        role_id = int(match.group(1))
+        if role_id in seen_role_ids:
+            continue
+        seen_role_ids.add(role_id)
+
+        role = member.guild.get_role(role_id)
+        if role is None:
+            continue
+
+        if role.mentionable or can_mention_all_roles:
+            allowed_roles.append(role)
+
+    return discord.AllowedMentions(
+        everyone=False,
+        users=True,
+        roles=allowed_roles,
+        replied_user=False,
+    )
 SCHEDULER_INTERVAL_SECONDS = 30
 MAX_DELIVERIES_PER_CHECK = 20
 
@@ -296,7 +338,9 @@ class Fun(commands.Cog):
         try:
             await channel.send(
                 content=message,
-                allowed_mentions=discord.AllowedMentions.none(),
+                allowed_mentions=_allowed_mentions_for(
+                    interaction.user, channel, message
+                ),
                 suppress_embeds=False,
             )
         except discord.Forbidden:
@@ -613,7 +657,9 @@ class Fun(commands.Cog):
             try:
                 await destination.send(
                     content=str(capsule["message"]),
-                    allowed_mentions=discord.AllowedMentions.none(),
+                    allowed_mentions=_allowed_mentions_for(
+                        creator, destination, str(capsule["message"])
+                    ),
                     suppress_embeds=False,
                 )
             except discord.Forbidden:
