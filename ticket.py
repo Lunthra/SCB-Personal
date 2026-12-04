@@ -1,7 +1,7 @@
 from __future__ import annotations
 import asyncio, re, sqlite3
 import os
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 import discord
@@ -40,6 +40,9 @@ def init_db():
         CREATE TABLE IF NOT EXISTS abuse_levels(guild_id INTEGER NOT NULL,user_id INTEGER NOT NULL,level INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(guild_id,user_id));
         CREATE TABLE IF NOT EXISTS spam_attempts(guild_id INTEGER NOT NULL,user_id INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(guild_id,user_id));
         CREATE TABLE IF NOT EXISTS settings(guild_id INTEGER PRIMARY KEY,panel_channel_id INTEGER,log_channel_id INTEGER);
+        CREATE TABLE IF NOT EXISTS mana_awards(id INTEGER PRIMARY KEY AUTOINCREMENT,guild_id INTEGER NOT NULL,user_id INTEGER NOT NULL,amount INTEGER NOT NULL,tier TEXT NOT NULL,reason TEXT,awarded_by INTEGER NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS mana_scores(guild_id INTEGER NOT NULL,user_id INTEGER NOT NULL,month_key TEXT NOT NULL,points INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(guild_id,user_id,month_key));
+        CREATE TABLE IF NOT EXISTS mana_boards(guild_id INTEGER NOT NULL,channel_id INTEGER NOT NULL,message_id INTEGER NOT NULL,month_key TEXT NOT NULL,PRIMARY KEY(guild_id,channel_id));
         """)
         # Preserve the escalation level when upgrading an existing ticket.db.
         db.execute("INSERT OR IGNORE INTO abuse_levels(guild_id,user_id,level,updated_at) SELECT guild_id,user_id,COUNT(*),COALESCE(MAX(created_at),CURRENT_TIMESTAMP) FROM punishments GROUP BY guild_id,user_id")
@@ -109,6 +112,10 @@ class SuggestionCloseView(discord.ui.View):
 class TicketCog(commands.Cog):
     def __init__(self,bot):
         self.bot=bot; self._locks={}; init_db(); self.purge_old_data(); self.retention_cleanup.start(); bot.add_view(TicketPanelView()); bot.add_view(TicketActionsView())
+        self.mana_group=app_commands.Group(name="mana",description="Award Mana and view the monthly leaderboard")
+        self.mana_group.add_command(app_commands.Command(name="give",description="Award Mana to a member (Administrators only)",callback=self.mana_give))
+        self.mana_group.add_command(app_commands.Command(name="leaderboard",description="Post or refresh the Mana leaderboard in this channel",callback=self.mana_leaderboard))
+        bot.tree.add_command(self.mana_group)
     def lock(self,key): return self._locks.setdefault(key,asyncio.Lock())
     @tasks.loop(hours=6)
     async def retention_cleanup(self):
@@ -124,6 +131,7 @@ class TicketCog(commands.Cog):
             db.execute("DELETE FROM spam_attempts WHERE last_at < datetime('now','-2 days')")
             db.execute("DELETE FROM abuse_events WHERE (event_type='confirmed_abuse' AND created_at < datetime('now','-28 days')) OR (event_type!='confirmed_abuse' AND created_at < datetime('now','-2 days'))")
             db.execute("DELETE FROM punishments WHERE created_at < datetime('now','-28 days')")
+            db.execute("DELETE FROM mana_awards WHERE created_at < datetime('now','-28 days')")
             db.execute("PRAGMA incremental_vacuum(200)")
     @retention_cleanup.error
     async def retention_cleanup_error(self,error):
@@ -159,6 +167,83 @@ class TicketCog(commands.Cog):
             await ch.send(text,allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException as error:
             print(f"Could not send ticket log to channel {ch.id}: {error}")
+    def mana_embed(self,guild,month_key):
+        with connect_db() as db:
+            rows=db.execute("SELECT user_id,points FROM mana_scores WHERE guild_id=? AND month_key=? ORDER BY points DESC,user_id ASC LIMIT 10",(guild.id,month_key)).fetchall()
+        month_name=datetime.strptime(month_key,"%Y-%m").strftime("%B %Y")
+        medals=("🥇","🥈","🥉")
+        if rows:
+            lines=[]
+            for index,row in enumerate(rows):
+                rank=medals[index] if index<3 else f"**{index+1}.**"
+                lines.append(f"{rank} <@{row['user_id']}> — **{row['points']:,} Mana**")
+            description="\n".join(lines)
+        else:
+            description="No Mana has been awarded this month yet. 🌱"
+        embed=discord.Embed(title="💠 SCB MANA LEADERBOARD",description=f"**{month_name} · Top contributors**\n\n{description}",color=discord.Color.from_rgb(116,79,220))
+        embed.set_footer(text="Mana is awarded by administrators for valuable suggestions.")
+        return embed
+    async def refresh_mana_boards(self,guild,month_key):
+        with connect_db() as db:
+            boards=db.execute("SELECT channel_id,message_id FROM mana_boards WHERE guild_id=?",(guild.id,)).fetchall()
+        embed=self.mana_embed(guild,month_key)
+        for board in boards:
+            channel=guild.get_channel(board["channel_id"])
+            if channel is None:
+                try: channel=await guild.fetch_channel(board["channel_id"])
+                except (discord.NotFound,discord.Forbidden,discord.HTTPException): channel=None
+            if not isinstance(channel,discord.TextChannel): continue
+            try:
+                message=await channel.fetch_message(board["message_id"])
+                await message.edit(embed=embed)
+                with connect_db() as db: db.execute("UPDATE mana_boards SET month_key=? WHERE guild_id=? AND channel_id=?",(month_key,guild.id,channel.id))
+            except discord.NotFound:
+                with connect_db() as db: db.execute("DELETE FROM mana_boards WHERE guild_id=? AND channel_id=?",(guild.id,channel.id))
+            except (discord.Forbidden,discord.HTTPException) as error:
+                print(f"Could not refresh Mana leaderboard in channel {channel.id}: {error}")
+    @app_commands.choices(tier=[
+        app_commands.Choice(name="Good suggestion — 200 Mana",value="good"),
+        app_commands.Choice(name="Better suggestion — 400 Mana",value="better"),
+        app_commands.Choice(name="Outstanding suggestion — 600 Mana",value="best"),
+    ])
+    async def mana_give(self,interaction:discord.Interaction,member:discord.Member,tier:app_commands.Choice[str],reason:Optional[str]=None):
+        if not isinstance(interaction.user,discord.Member) or not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("Only members with the Discord Administrator permission can award Mana.",ephemeral=True); return
+        if member.bot:
+            await interaction.response.send_message("Mana can only be awarded to a server member, not a bot.",ephemeral=True); return
+        amounts={"good":200,"better":400,"best":600}
+        amount=amounts[tier.value]
+        month_key=datetime.now(timezone.utc).strftime("%Y-%m")
+        with connect_db() as db:
+            db.execute("INSERT INTO mana_awards(guild_id,user_id,amount,tier,reason,awarded_by) VALUES(?,?,?,?,?,?)",(interaction.guild_id,member.id,amount,tier.value,reason,interaction.user.id))
+            db.execute("INSERT INTO mana_scores(guild_id,user_id,month_key,points) VALUES(?,?,?,?) ON CONFLICT(guild_id,user_id,month_key) DO UPDATE SET points=points+excluded.points,updated_at=CURRENT_TIMESTAMP",(interaction.guild_id,member.id,month_key,amount))
+        messages={
+            "good":f"🌱 {member.mention}, your good suggestion earned you **200 Mana**! Thank you for helping our community grow. 💚",
+            "better":f"✨ {member.mention}, your great suggestion earned you **400 Mana**! Thank you for sharing an idea that can make SCB better. 💜",
+            "best":f"👑 {member.mention}, your outstanding suggestion earned you **600 Mana**! Thank you for bringing such a brilliant idea to SCB. 🌟",
+        }
+        await interaction.response.send_message(messages[tier.value],allowed_mentions=discord.AllowedMentions(users=[member]))
+        await self.refresh_mana_boards(interaction.guild,month_key)
+    async def mana_leaderboard(self,interaction:discord.Interaction):
+        if interaction.guild is None or not isinstance(interaction.channel,discord.TextChannel):
+            await interaction.response.send_message("Use this command in a server text channel.",ephemeral=True); return
+        await interaction.response.defer(ephemeral=True)
+        month_key=datetime.now(timezone.utc).strftime("%Y-%m")
+        with connect_db() as db:
+            row=db.execute("SELECT message_id FROM mana_boards WHERE guild_id=? AND channel_id=?",(interaction.guild_id,interaction.channel_id)).fetchone()
+        message=None
+        if row:
+            try: message=await interaction.channel.fetch_message(row["message_id"])
+            except discord.NotFound: message=None
+            except (discord.Forbidden,discord.HTTPException) as error:
+                await interaction.edit_original_response(content=f"I couldn't access the saved leaderboard message: {error}"); return
+        if message:
+            await message.edit(embed=self.mana_embed(interaction.guild,month_key))
+        else:
+            message=await interaction.channel.send(embed=self.mana_embed(interaction.guild,month_key))
+        with connect_db() as db:
+            db.execute("INSERT INTO mana_boards(guild_id,channel_id,message_id,month_key) VALUES(?,?,?,?) ON CONFLICT(guild_id,channel_id) DO UPDATE SET message_id=excluded.message_id,month_key=excluded.month_key",(interaction.guild_id,interaction.channel_id,message.id,month_key))
+        await interaction.edit_original_response(content=f"Mana leaderboard is ready in {interaction.channel.mention}.")
     async def blocked(self,guild,member,kind):
         with connect_db() as db:
             db.execute("INSERT INTO abuse_events(guild_id,user_id,event_type,details) VALUES(?,?,?,?)",(guild.id,member.id,"duplicate_blocked",f"Duplicate {kind} ticket attempt"))
