@@ -10,6 +10,8 @@ from discord.ext import commands, tasks
 
 TICKET_CATEGORY_ID = 1487396459144937492
 LOG_CATEGORY_ID = 1487398630582390929
+PANEL_CHANNEL_NAME = "𖤍・🎟️・ticket-panel"
+LOG_CHANNEL_NAME = "⚜・🎫・ticket-logs"
 MODERATOR_ROLE_ID = 1498339968500629585
 ADMIN_ROLE_IDS = {1470729054477881387, 1511871269786751056}
 DB_PATH = Path(os.getenv("TICKET_DB_PATH", str(Path(__file__).resolve().with_name("ticket.db"))))
@@ -138,13 +140,13 @@ class TicketCog(commands.Cog):
                 try: category=await guild.fetch_channel(LOG_CATEGORY_ID)
                 except (discord.NotFound,discord.Forbidden,discord.HTTPException): category=None
             if isinstance(category,discord.CategoryChannel):
-                ch=discord.utils.get(category.text_channels,name="ticket-logs")
+                ch=discord.utils.get(category.text_channels,name=LOG_CHANNEL_NAME)
             if ch is None:
-                ch=discord.utils.get(guild.text_channels,name="ticket-logs")
+                ch=discord.utils.get(guild.text_channels,name=LOG_CHANNEL_NAME)
             if ch is None:
                 try:
                     channels=await guild.fetch_channels()
-                    ch=next((item for item in channels if isinstance(item,discord.TextChannel) and item.name=="ticket-logs" and item.category_id==LOG_CATEGORY_ID),None)
+                    ch=next((item for item in channels if isinstance(item,discord.TextChannel) and item.name==LOG_CHANNEL_NAME and item.category_id==LOG_CATEGORY_ID),None)
                 except (discord.Forbidden,discord.HTTPException) as error:
                     print(f"Could not look up ticket log channel in guild {guild.id}: {error}")
             if ch:
@@ -311,8 +313,8 @@ class TicketCog(commands.Cog):
         guild=interaction.guild; tc=guild.get_channel(TICKET_CATEGORY_ID); lc=guild.get_channel(LOG_CATEGORY_ID)
         if not isinstance(tc,discord.CategoryChannel) or not isinstance(lc,discord.CategoryChannel): await interaction.response.send_message("A configured category ID does not resolve in this server.",ephemeral=True); return
         try:
-            panel=discord.utils.get(tc.text_channels,name="ticket-panel") or await guild.create_text_channel("ticket-panel",category=tc,reason="Ticket setup")
-            logs=discord.utils.get(lc.text_channels,name="ticket-logs") or await guild.create_text_channel("ticket-logs",category=lc,reason="Ticket setup")
+            panel=discord.utils.get(tc.text_channels,name=PANEL_CHANNEL_NAME) or await guild.create_text_channel(PANEL_CHANNEL_NAME,category=tc,reason="Ticket setup")
+            logs=discord.utils.get(lc.text_channels,name=LOG_CHANNEL_NAME) or await guild.create_text_channel(LOG_CHANNEL_NAME,category=lc,reason="Ticket setup")
             with connect_db() as db: db.execute("INSERT INTO settings VALUES(?,?,?) ON CONFLICT(guild_id) DO UPDATE SET panel_channel_id=excluded.panel_channel_id,log_channel_id=excluded.log_channel_id",(guild.id,panel.id,logs.id))
             async for msg in panel.history(limit=50):
                 if msg.author.id==self.bot.user.id and msg.embeds and (msg.embeds[0].title or "").startswith(("✨ SECRET CULT OF BAKCHODS", "🏴‍☠️ SCB TICKETS")):
