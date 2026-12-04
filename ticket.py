@@ -120,6 +120,7 @@ class TicketCog(commands.Cog):
         self.bot=bot; self._locks={}; init_db(); self.purge_old_data(); self.retention_cleanup.start(); bot.add_view(TicketPanelView()); bot.add_view(TicketActionsView())
         self.mana_group=app_commands.Group(name="mana",description="Award Mana and view the monthly leaderboard")
         self.mana_group.add_command(app_commands.Command(name="give",description="Award Mana to a member (Administrators only)",callback=self.mana_give))
+        self.mana_group.add_command(app_commands.Command(name="remove",description="Remove a custom amount of Mana (Administrators only)",callback=self.mana_remove))
         self.mana_group.add_command(app_commands.Command(name="leaderboard",description="Post a new Mana leaderboard in this channel",callback=self.mana_leaderboard))
         bot.tree.add_command(self.mana_group)
     def lock(self,key): return self._locks.setdefault(key,asyncio.Lock())
@@ -175,7 +176,7 @@ class TicketCog(commands.Cog):
             print(f"Could not send ticket log to channel {ch.id}: {error}")
     def mana_embed(self,guild,month_key):
         with connect_db() as db:
-            rows=db.execute("SELECT user_id,points FROM mana_scores WHERE guild_id=? AND month_key=? ORDER BY points DESC,user_id ASC LIMIT 10",(guild.id,month_key)).fetchall()
+            rows=db.execute("SELECT user_id,points FROM mana_scores WHERE guild_id=? AND month_key=? AND points>0 ORDER BY points DESC,user_id ASC LIMIT 10",(guild.id,month_key)).fetchall()
         month_name=datetime.strptime(month_key,"%Y-%m").strftime("%B %Y")
         medals=("🥇","🥈","🥉")
         if rows:
@@ -229,6 +230,25 @@ class TicketCog(commands.Cog):
             "best":f"👑 {member.mention}, your outstanding suggestion earned you **600 Mana**! Thank you for bringing such a brilliant idea to SCB. 🌟",
         }
         await interaction.response.send_message(messages[tier.value],allowed_mentions=discord.AllowedMentions(users=[member]))
+        await self.refresh_mana_boards(interaction.guild,month_key)
+    async def mana_remove(self,interaction:discord.Interaction,member:discord.Member,amount:app_commands.Range[int,1,2147483647],reason:Optional[str]=None):
+        if not isinstance(interaction.user,discord.Member) or not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("Only members with the Discord Administrator permission can remove Mana.",ephemeral=True); return
+        month_key=datetime.now(timezone.utc).strftime("%Y-%m")
+        with connect_db() as db:
+            row=db.execute("SELECT points FROM mana_scores WHERE guild_id=? AND user_id=? AND month_key=?",(interaction.guild_id,member.id,month_key)).fetchone()
+            balance=row["points"] if row else 0
+            if amount>balance:
+                await interaction.response.send_message(f"{member.mention} has **{balance:,} Mana** this month, so I can't remove {amount:,}.",ephemeral=True)
+                return
+            db.execute("UPDATE mana_scores SET points=points-?,updated_at=CURRENT_TIMESTAMP WHERE guild_id=? AND user_id=? AND month_key=?",(amount,interaction.guild_id,member.id,month_key))
+            db.execute("INSERT INTO mana_awards(guild_id,user_id,amount,tier,reason,awarded_by) VALUES(?,?,?,?,?,?)",(interaction.guild_id,member.id,-amount,"removal",reason,interaction.user.id))
+            new_balance=balance-amount
+            if new_balance==0:
+                db.execute("DELETE FROM mana_scores WHERE guild_id=? AND user_id=? AND month_key=?",(interaction.guild_id,member.id,month_key))
+        reason_text=f" Reason: {reason}" if reason else ""
+        await interaction.response.send_message(f"Removed **{amount:,} Mana** from {member.mention}. Their monthly balance is now **{new_balance:,} Mana**.{reason_text}",ephemeral=True)
+        await self.log(interaction.guild,f"⚖️ {interaction.user.mention} removed **{amount:,} Mana** from {member.mention}.{reason_text}")
         await self.refresh_mana_boards(interaction.guild,month_key)
     async def mana_leaderboard(self,interaction:discord.Interaction):
         if interaction.guild is None or not isinstance(interaction.channel,(discord.TextChannel,discord.Thread)):
