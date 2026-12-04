@@ -42,8 +42,14 @@ def init_db():
         CREATE TABLE IF NOT EXISTS settings(guild_id INTEGER PRIMARY KEY,panel_channel_id INTEGER,log_channel_id INTEGER);
         CREATE TABLE IF NOT EXISTS mana_awards(id INTEGER PRIMARY KEY AUTOINCREMENT,guild_id INTEGER NOT NULL,user_id INTEGER NOT NULL,amount INTEGER NOT NULL,tier TEXT NOT NULL,reason TEXT,awarded_by INTEGER NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS mana_scores(guild_id INTEGER NOT NULL,user_id INTEGER NOT NULL,month_key TEXT NOT NULL,points INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(guild_id,user_id,month_key));
-        CREATE TABLE IF NOT EXISTS mana_boards(guild_id INTEGER NOT NULL,channel_id INTEGER NOT NULL,message_id INTEGER NOT NULL,month_key TEXT NOT NULL,PRIMARY KEY(guild_id,channel_id));
+        CREATE TABLE IF NOT EXISTS mana_boards(id INTEGER PRIMARY KEY AUTOINCREMENT,guild_id INTEGER NOT NULL,channel_id INTEGER NOT NULL,message_id INTEGER NOT NULL,month_key TEXT NOT NULL);
         """)
+        board_columns={row["name"] for row in db.execute("PRAGMA table_info(mana_boards)").fetchall()}
+        if "id" not in board_columns:
+            db.execute("ALTER TABLE mana_boards RENAME TO mana_boards_legacy")
+            db.execute("CREATE TABLE mana_boards(id INTEGER PRIMARY KEY AUTOINCREMENT,guild_id INTEGER NOT NULL,channel_id INTEGER NOT NULL,message_id INTEGER NOT NULL,month_key TEXT NOT NULL)")
+            db.execute("INSERT INTO mana_boards(guild_id,channel_id,message_id,month_key) SELECT guild_id,channel_id,message_id,month_key FROM mana_boards_legacy")
+            db.execute("DROP TABLE mana_boards_legacy")
         # Preserve the escalation level when upgrading an existing ticket.db.
         db.execute("INSERT OR IGNORE INTO abuse_levels(guild_id,user_id,level,updated_at) SELECT guild_id,user_id,COUNT(*),COALESCE(MAX(created_at),CURRENT_TIMESTAMP) FROM punishments GROUP BY guild_id,user_id")
 
@@ -114,7 +120,7 @@ class TicketCog(commands.Cog):
         self.bot=bot; self._locks={}; init_db(); self.purge_old_data(); self.retention_cleanup.start(); bot.add_view(TicketPanelView()); bot.add_view(TicketActionsView())
         self.mana_group=app_commands.Group(name="mana",description="Award Mana and view the monthly leaderboard")
         self.mana_group.add_command(app_commands.Command(name="give",description="Award Mana to a member (Administrators only)",callback=self.mana_give))
-        self.mana_group.add_command(app_commands.Command(name="leaderboard",description="Post or refresh the Mana leaderboard in this channel",callback=self.mana_leaderboard))
+        self.mana_group.add_command(app_commands.Command(name="leaderboard",description="Post a new Mana leaderboard in this channel",callback=self.mana_leaderboard))
         bot.tree.add_command(self.mana_group)
     def lock(self,key): return self._locks.setdefault(key,asyncio.Lock())
     @tasks.loop(hours=6)
@@ -185,20 +191,20 @@ class TicketCog(commands.Cog):
         return embed
     async def refresh_mana_boards(self,guild,month_key):
         with connect_db() as db:
-            boards=db.execute("SELECT channel_id,message_id FROM mana_boards WHERE guild_id=?",(guild.id,)).fetchall()
+            boards=db.execute("SELECT id,channel_id,message_id FROM mana_boards WHERE guild_id=?",(guild.id,)).fetchall()
         embed=self.mana_embed(guild,month_key)
         for board in boards:
-            channel=guild.get_channel(board["channel_id"])
+            channel=guild.get_channel_or_thread(board["channel_id"])
             if channel is None:
                 try: channel=await guild.fetch_channel(board["channel_id"])
                 except (discord.NotFound,discord.Forbidden,discord.HTTPException): channel=None
-            if not isinstance(channel,discord.TextChannel): continue
+            if not isinstance(channel,(discord.TextChannel,discord.Thread)): continue
             try:
                 message=await channel.fetch_message(board["message_id"])
                 await message.edit(embed=embed)
-                with connect_db() as db: db.execute("UPDATE mana_boards SET month_key=? WHERE guild_id=? AND channel_id=?",(month_key,guild.id,channel.id))
+                with connect_db() as db: db.execute("UPDATE mana_boards SET month_key=? WHERE id=?",(month_key,board["id"]))
             except discord.NotFound:
-                with connect_db() as db: db.execute("DELETE FROM mana_boards WHERE guild_id=? AND channel_id=?",(guild.id,channel.id))
+                with connect_db() as db: db.execute("DELETE FROM mana_boards WHERE id=?",(board["id"],))
             except (discord.Forbidden,discord.HTTPException) as error:
                 print(f"Could not refresh Mana leaderboard in channel {channel.id}: {error}")
     @app_commands.choices(tier=[
@@ -225,25 +231,18 @@ class TicketCog(commands.Cog):
         await interaction.response.send_message(messages[tier.value],allowed_mentions=discord.AllowedMentions(users=[member]))
         await self.refresh_mana_boards(interaction.guild,month_key)
     async def mana_leaderboard(self,interaction:discord.Interaction):
-        if interaction.guild is None or not isinstance(interaction.channel,discord.TextChannel):
-            await interaction.response.send_message("Use this command in a server text channel.",ephemeral=True); return
+        if interaction.guild is None or not isinstance(interaction.channel,(discord.TextChannel,discord.Thread)):
+            await interaction.response.send_message("Use this command in a server text channel or thread.",ephemeral=True); return
         await interaction.response.defer(ephemeral=True)
         month_key=datetime.now(timezone.utc).strftime("%Y-%m")
-        with connect_db() as db:
-            row=db.execute("SELECT message_id FROM mana_boards WHERE guild_id=? AND channel_id=?",(interaction.guild_id,interaction.channel_id)).fetchone()
-        message=None
-        if row:
-            try: message=await interaction.channel.fetch_message(row["message_id"])
-            except discord.NotFound: message=None
-            except (discord.Forbidden,discord.HTTPException) as error:
-                await interaction.edit_original_response(content=f"I couldn't access the saved leaderboard message: {error}"); return
-        if message:
-            await message.edit(embed=self.mana_embed(interaction.guild,month_key))
-        else:
+        try:
             message=await interaction.channel.send(embed=self.mana_embed(interaction.guild,month_key))
+        except (discord.Forbidden,discord.HTTPException) as error:
+            await interaction.edit_original_response(content=f"I couldn't post a leaderboard here. Check the bot's channel permissions. ({error})")
+            return
         with connect_db() as db:
-            db.execute("INSERT INTO mana_boards(guild_id,channel_id,message_id,month_key) VALUES(?,?,?,?) ON CONFLICT(guild_id,channel_id) DO UPDATE SET message_id=excluded.message_id,month_key=excluded.month_key",(interaction.guild_id,interaction.channel_id,message.id,month_key))
-        await interaction.edit_original_response(content=f"Mana leaderboard is ready in {interaction.channel.mention}.")
+            db.execute("INSERT INTO mana_boards(guild_id,channel_id,message_id,month_key) VALUES(?,?,?,?)",(interaction.guild_id,interaction.channel_id,message.id,month_key))
+        await interaction.edit_original_response(content=f"Posted a new Mana leaderboard: {message.jump_url}")
     async def blocked(self,guild,member,kind):
         with connect_db() as db:
             db.execute("INSERT INTO abuse_events(guild_id,user_id,event_type,details) VALUES(?,?,?,?)",(guild.id,member.id,"duplicate_blocked",f"Duplicate {kind} ticket attempt"))
