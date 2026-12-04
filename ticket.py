@@ -1,21 +1,23 @@
 from __future__ import annotations
 import asyncio, re, sqlite3
+import os
 from datetime import timedelta
 from pathlib import Path
 from typing import Optional
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 TICKET_CATEGORY_ID = 1487396459144937492
 LOG_CATEGORY_ID = 1487398630582390929
 MODERATOR_ROLE_ID = 1498339968500629585
 ADMIN_ROLE_IDS = {1470729054477881387, 1511871269786751056}
-DB_PATH = Path(__file__).resolve().with_name("ticket.db")
+DB_PATH = Path(os.getenv("TICKET_DB_PATH", str(Path(__file__).resolve().with_name("ticket.db"))))
 PANEL_IMAGE_PATH = Path(__file__).resolve().with_name("ticket_banner.png")
 ABUSE_TIMEOUT_DAYS = (1, 3, 7, 14, 28)
 
 def connect_db():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(DB_PATH, timeout=15)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
@@ -23,15 +25,22 @@ def connect_db():
 
 def init_db():
     with connect_db() as db:
+        # Incremental auto-vacuum reclaims pages freed by retention cleanup.
+        if db.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
+            db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            db.execute("VACUUM")
         db.executescript("""
         CREATE TABLE IF NOT EXISTS counters(guild_id INTEGER NOT NULL,ticket_type TEXT NOT NULL,last_number INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(guild_id,ticket_type));
         CREATE TABLE IF NOT EXISTS tickets(channel_id INTEGER PRIMARY KEY,guild_id INTEGER NOT NULL,user_id INTEGER NOT NULL,ticket_type TEXT NOT NULL,number INTEGER NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,closed_at TEXT,closed_by INTEGER,UNIQUE(guild_id,ticket_type,number));
         CREATE INDEX IF NOT EXISTS tickets_open_lookup ON tickets(guild_id,user_id,ticket_type,status);
         CREATE TABLE IF NOT EXISTS abuse_events(id INTEGER PRIMARY KEY AUTOINCREMENT,guild_id INTEGER NOT NULL,user_id INTEGER NOT NULL,event_type TEXT NOT NULL,details TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS punishments(id INTEGER PRIMARY KEY AUTOINCREMENT,guild_id INTEGER NOT NULL,user_id INTEGER NOT NULL,reason TEXT NOT NULL,days INTEGER NOT NULL,issued_by INTEGER NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS abuse_levels(guild_id INTEGER NOT NULL,user_id INTEGER NOT NULL,level INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(guild_id,user_id));
         CREATE TABLE IF NOT EXISTS spam_attempts(guild_id INTEGER NOT NULL,user_id INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(guild_id,user_id));
         CREATE TABLE IF NOT EXISTS settings(guild_id INTEGER PRIMARY KEY,panel_channel_id INTEGER,log_channel_id INTEGER);
         """)
+        # Preserve the escalation level when upgrading an existing ticket.db.
+        db.execute("INSERT OR IGNORE INTO abuse_levels(guild_id,user_id,level,updated_at) SELECT guild_id,user_id,COUNT(*),COALESCE(MAX(created_at),CURRENT_TIMESTAMP) FROM punishments GROUP BY guild_id,user_id")
 
 def clean_name(value: str) -> str:
     return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", value.casefold())).strip("-")[:30].strip("-") or "member"
@@ -84,16 +93,70 @@ class TicketActionsView(discord.ui.View):
             await interaction.response.send_message("Only moderators and admins can report ticket abuse.",ephemeral=True); return
         await interaction.client.get_cog("TicketCog").confirm_abuse(interaction)
 
+class SuggestionCloseView(discord.ui.View):
+    def __init__(self,cog):
+        super().__init__(timeout=90)
+        self.cog=cog
+    @discord.ui.button(label="Helpful — close and thank",style=discord.ButtonStyle.success,emoji="💚")
+    async def close_and_thank(self,interaction,button):
+        await self.cog.close_ticket(interaction,send_thanks=True)
+    @discord.ui.button(label="Close without thanks",style=discord.ButtonStyle.secondary,emoji="🔒")
+    async def close_without_thanks(self,interaction,button):
+        await self.cog.close_ticket(interaction,send_thanks=False)
+
 class TicketCog(commands.Cog):
     def __init__(self,bot):
-        self.bot=bot; self._locks={}; init_db(); bot.add_view(TicketPanelView()); bot.add_view(TicketActionsView())
+        self.bot=bot; self._locks={}; init_db(); self.purge_old_data(); self.retention_cleanup.start(); bot.add_view(TicketPanelView()); bot.add_view(TicketActionsView())
     def lock(self,key): return self._locks.setdefault(key,asyncio.Lock())
+    @tasks.loop(hours=6)
+    async def retention_cleanup(self):
+        self.purge_old_data()
+    @retention_cleanup.before_loop
+    async def before_retention_cleanup(self):
+        await self.bot.wait_until_ready()
+    def purge_old_data(self):
+        with connect_db() as db:
+            # Keep open ticket rows for their live controls. Closed ticket detail
+            # is retained for 48 hours. Abuse detail is retained for 28 days.
+            db.execute("DELETE FROM tickets WHERE status='closed' AND closed_at < datetime('now','-2 days')")
+            db.execute("DELETE FROM spam_attempts WHERE last_at < datetime('now','-2 days')")
+            db.execute("DELETE FROM abuse_events WHERE (event_type='confirmed_abuse' AND created_at < datetime('now','-28 days')) OR (event_type!='confirmed_abuse' AND created_at < datetime('now','-2 days'))")
+            db.execute("DELETE FROM punishments WHERE created_at < datetime('now','-28 days')")
+            db.execute("PRAGMA incremental_vacuum(200)")
+    @retention_cleanup.error
+    async def retention_cleanup_error(self,error):
+        print(f"Ticket retention cleanup failed: {error}")
     async def log(self,guild,text):
         with connect_db() as db: row=db.execute("SELECT log_channel_id FROM settings WHERE guild_id=?",(guild.id,)).fetchone()
         ch=guild.get_channel(row[0]) if row and row[0] else None
-        if ch:
-            try: await ch.send(text,allowed_mentions=discord.AllowedMentions.none())
-            except discord.HTTPException: pass
+        if ch is None and row and row[0]:
+            try: ch=await guild.fetch_channel(row[0])
+            except (discord.NotFound,discord.Forbidden,discord.HTTPException): ch=None
+        if ch is None:
+            category=guild.get_channel(LOG_CATEGORY_ID)
+            if category is None:
+                try: category=await guild.fetch_channel(LOG_CATEGORY_ID)
+                except (discord.NotFound,discord.Forbidden,discord.HTTPException): category=None
+            if isinstance(category,discord.CategoryChannel):
+                ch=discord.utils.get(category.text_channels,name="ticket-logs")
+            if ch is None:
+                ch=discord.utils.get(guild.text_channels,name="ticket-logs")
+            if ch is None:
+                try:
+                    channels=await guild.fetch_channels()
+                    ch=next((item for item in channels if isinstance(item,discord.TextChannel) and item.name=="ticket-logs" and item.category_id==LOG_CATEGORY_ID),None)
+                except (discord.Forbidden,discord.HTTPException) as error:
+                    print(f"Could not look up ticket log channel in guild {guild.id}: {error}")
+            if ch:
+                with connect_db() as db:
+                    db.execute("INSERT INTO settings(guild_id,log_channel_id) VALUES(?,?) ON CONFLICT(guild_id) DO UPDATE SET log_channel_id=excluded.log_channel_id",(guild.id,ch.id))
+        if not isinstance(ch,discord.TextChannel):
+            print(f"Ticket log channel not found for guild {guild.id}; run /ticket setup and verify {LOG_CATEGORY_ID}.")
+            return
+        try:
+            await ch.send(text,allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as error:
+            print(f"Could not send ticket log to channel {ch.id}: {error}")
     async def blocked(self,guild,member,kind):
         with connect_db() as db:
             db.execute("INSERT INTO abuse_events(guild_id,user_id,event_type,details) VALUES(?,?,?,?)",(guild.id,member.id,"duplicate_blocked",f"Duplicate {kind} ticket attempt"))
@@ -103,8 +166,12 @@ class TicketCog(commands.Cog):
         if n>=4 and n in (4,6,8,10,12): await self.apply_timeout(guild,member,None,"Repeated ticket creation spam")
     async def apply_timeout(self,guild,member,issuer,reason):
         with connect_db() as db:
-            count=db.execute("SELECT COUNT(*) FROM punishments WHERE guild_id=? AND user_id=?",(guild.id,member.id)).fetchone()[0]
-            days=ABUSE_TIMEOUT_DAYS[min(count,len(ABUSE_TIMEOUT_DAYS)-1)]
+            level=db.execute("SELECT level FROM abuse_levels WHERE guild_id=? AND user_id=?",(guild.id,member.id)).fetchone()
+            if level is None:
+                prior=db.execute("SELECT COUNT(*) FROM punishments WHERE guild_id=? AND user_id=?",(guild.id,member.id)).fetchone()[0]
+            else:
+                prior=level["level"]
+            days=ABUSE_TIMEOUT_DAYS[min(prior,len(ABUSE_TIMEOUT_DAYS)-1)]
         try:
             await member.timeout(timedelta(days=days),reason=reason)
         except (discord.Forbidden,discord.HTTPException) as error:
@@ -112,6 +179,7 @@ class TicketCog(commands.Cog):
             return None
         with connect_db() as db:
             db.execute("INSERT INTO punishments(guild_id,user_id,reason,days,issued_by) VALUES(?,?,?,?,?)",(guild.id,member.id,reason,days,issuer.id if issuer else self.bot.user.id))
+            db.execute("INSERT INTO abuse_levels(guild_id,user_id,level) VALUES(?,?,1) ON CONFLICT(guild_id,user_id) DO UPDATE SET level=level+1,updated_at=CURRENT_TIMESTAMP",(guild.id,member.id))
         await self.log(guild,f"⏱️ {member.mention} timed out for **{days} day(s)**. Reason: {reason}")
         return days
     async def create_ticket(self,interaction,kind):
@@ -141,13 +209,45 @@ class TicketCog(commands.Cog):
             embed.add_field(name="Ticket",value=f"{kind.title()} #{number:03d}",inline=True); embed.add_field(name="Opened by",value=member.mention,inline=True)
             await channel.send(content=f"{member.mention} <@&{MODERATOR_ROLE_ID}>",embed=embed,view=TicketActionsView(),allowed_mentions=discord.AllowedMentions(users=[member],roles=[discord.Object(id=MODERATOR_ROLE_ID)]))
             await interaction.response.send_message(f"Your {kind} ticket is ready: {channel.mention}",ephemeral=True); await self.log(guild,f"📩 {member.mention} opened **{kind.title()} #{number:03d}**: {channel.mention}")
-    async def close_ticket(self,interaction):
+    async def close_ticket(self,interaction,send_thanks=None):
         if not isinstance(interaction.user,discord.Member) or not is_staff(interaction.user): await interaction.response.send_message("Only moderators and admins can close tickets.",ephemeral=True); return
         with connect_db() as db:
             row=db.execute("SELECT * FROM tickets WHERE channel_id=? AND status='open'",(interaction.channel_id,)).fetchone()
-            if row: db.execute("UPDATE tickets SET status='closed',closed_at=CURRENT_TIMESTAMP,closed_by=? WHERE channel_id=?",(interaction.user.id,interaction.channel_id))
-        if not row: await interaction.response.send_message("This is not an open ticket.",ephemeral=True); return
-        await interaction.response.send_message(f"Ticket closed by {interaction.user.mention}. Channel deletion in 10 seconds."); await self.log(interaction.guild,f"🔒 {interaction.user.mention} closed **{row['ticket_type'].title()} #{row['number']:03d}** for <@{row['user_id']}>")
+        kind=row["ticket_type"] if row else None
+        owner_id=row["user_id"] if row else None
+        number=row["number"] if row else None
+        channel=interaction.channel
+        if (kind is None or owner_id is None or number is None) and isinstance(channel,discord.TextChannel) and channel.category_id==TICKET_CATEGORY_ID and channel.topic:
+            match=re.search(r"(Suggestion|Report) ticket #?(\d+);?\s*owner\s+(\d+)",channel.topic,re.IGNORECASE)
+            if match:
+                kind=match.group(1).casefold(); number=int(match.group(2)); owner_id=int(match.group(3))
+        if not kind or not owner_id:
+            await interaction.response.send_message("I couldn't identify this ticket. Check that it is in the ticket category and its channel topic includes the owner.",ephemeral=True); return
+        if kind=="suggestion" and send_thanks is None:
+            await interaction.response.send_message("Was this a helpful suggestion? Choose whether to send the member a thank-you DM.",view=SuggestionCloseView(self),ephemeral=True); return
+        with connect_db() as db:
+            db.execute("INSERT OR IGNORE INTO tickets(channel_id,guild_id,user_id,ticket_type,number,status) VALUES(?,?,?,?,?,'open')",(interaction.channel_id,interaction.guild_id,owner_id,kind,number))
+            db.execute("UPDATE tickets SET status='closed',closed_at=CURRENT_TIMESTAMP,closed_by=? WHERE channel_id=? AND status='open'",(interaction.user.id,interaction.channel_id))
+        await interaction.response.send_message(f"Ticket closed by {interaction.user.mention}. Channel deletion in 10 seconds.",ephemeral=True)
+        await self.log(interaction.guild,f"🔒 {interaction.user.mention} closed **{kind.title()} #{number:03d}** for <@{owner_id}>.")
+        dm_status=""
+        if kind=="suggestion" and send_thanks:
+            member=interaction.guild.get_member(owner_id)
+            if member is None:
+                try: member=await interaction.guild.fetch_member(owner_id)
+                except (discord.NotFound,discord.Forbidden,discord.HTTPException): member=None
+            if member:
+                try:
+                    await member.send("💚 **Thank you for helping the community!**\n\nYour suggestion was reviewed by our moderators, and we appreciate you taking the time to share it with us. Ideas like yours help make **Secret Cult of Bakchods** better for everyone. 🌟")
+                    dm_status=" A thank-you DM was sent."
+                except discord.Forbidden:
+                    dm_status=" I couldn't DM the member; they may have server DMs disabled."
+                except discord.HTTPException as error:
+                    dm_status=f" The ticket closed, but Discord couldn't deliver the thank-you DM ({error})."
+            else:
+                dm_status=" The ticket closed, but I couldn't find the member to send the thank-you DM."
+            await self.log(interaction.guild,f"💌 Suggestion #{number:03d}: thank-you DM {'sent' if 'sent.' in dm_status else 'not delivered'} for <@{owner_id}>.")
+            await interaction.edit_original_response(content=f"Ticket closed.{dm_status}")
         await asyncio.sleep(10)
         try: await interaction.channel.delete(reason=f"Ticket closed by {interaction.user} ({interaction.user.id})")
         except discord.HTTPException: pass
