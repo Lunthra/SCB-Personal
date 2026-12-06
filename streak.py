@@ -205,6 +205,13 @@ class StreakCog(commands.Cog):
                         # seven-day window when the same update is observed twice.
                         deadline = float(row[0])
                     else:
+                        log.info(
+                            "Streak pin requested: forum=%s thread=%s message=%s already_pinned=%s",
+                            FORUM_CHANNEL_ID,
+                            getattr(message.channel, "id", None),
+                            message.id,
+                            message.pinned,
+                        )
                         if not message.pinned:
                             await message.pin(reason="Streak update: pin for seven days")
                         connection.execute(
@@ -214,7 +221,12 @@ class StreakCog(commands.Cog):
             except discord.NotFound:
                 return
             except discord.Forbidden:
-                log.warning("Missing permission to pin streak message %s", message.id)
+                log.exception(
+                    "Discord denied pin for streak message %s in channel/thread %s; "
+                    "grant the bot Manage Messages and Read Message History",
+                    message.id,
+                    getattr(message.channel, "id", None),
+                )
                 return
             except discord.HTTPException:
                 log.exception("Discord failed to pin streak message %s", message.id)
@@ -335,10 +347,32 @@ class StreakCog(commands.Cog):
             return
 
         if target is not None:
+            log.info(
+                "Streak trigger detected in thread=%s trigger_message=%s; pin target=%s",
+                message.channel.id,
+                message.id,
+                target.id,
+            )
             await self._pin_for_seven_days(target)
 
     @commands.Cog.listener("on_message")
     async def on_message(self, message: discord.Message) -> None:
+        # Forum starter messages are also sent through on_message. This covers
+        # a starter created with the Streak Update forum tag even when Discord's
+        # thread-create payload arrives before the tag metadata is populated.
+        if (
+            isinstance(message.channel, discord.Thread)
+            and message.channel.parent_id == FORUM_CHANNEL_ID
+            and message.id == message.channel.id
+            and await self._has_streak_forum_tag(message.channel)
+        ):
+            log.info(
+                "Streak forum tag detected on starter thread=%s message=%s",
+                message.channel.id,
+                message.id,
+            )
+            await self._pin_for_seven_days(message)
+            return
         await self._process_streak_message(message)
 
     @commands.Cog.listener("on_message_edit")
@@ -360,6 +394,7 @@ class StreakCog(commands.Cog):
         new_ids = {tag.id for tag in getattr(after, "applied_tags", ())}
         if old_ids == new_ids or not await self._has_streak_forum_tag(after):
             return
+        log.info("Streak forum tag added to thread=%s; pinning starter", after.id)
         try:
             starter = await after.fetch_message(after.id)
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
