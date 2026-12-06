@@ -50,10 +50,13 @@ class StreakCog(commands.Cog):
         self.bot = bot
         self._db_lock = asyncio.Lock()
         self._pin_tasks: dict[int, asyncio.Task[None]] = {}
+        self._startup_reconcile_task: Optional[asyncio.Task[None]] = None
         self._ensure_database()
 
     def cog_unload(self) -> None:
         self.unpin_due_messages.cancel()
+        if self._startup_reconcile_task is not None:
+            self._startup_reconcile_task.cancel()
         for task in self._pin_tasks.values():
             task.cancel()
 
@@ -402,10 +405,11 @@ class StreakCog(commands.Cog):
             return
         await self._pin_for_seven_days(starter)
 
-    async def cog_load(self) -> None:
-        self.unpin_due_messages.start()
-        # Restore all pending jobs on startup. Future jobs sleep until their
-        # deadlines; overdue jobs are unpinned immediately.
+    async def _startup_reconcile(self) -> None:
+        """Wait for login, then restore timers and inspect tagged forum posts."""
+        await self.bot.wait_until_ready()
+
+        # Restore persisted unpin jobs only after the client is connected.
         async with self._db_lock:
             with self._connect() as connection:
                 rows = connection.execute(
@@ -413,9 +417,7 @@ class StreakCog(commands.Cog):
                 ).fetchall()
         for message_id, channel_id, deadline in rows:
             self._schedule_unpin(int(message_id), int(channel_id), float(deadline))
-        # Reconcile active forum posts created before the extension loaded.
-        # This also catches posts whose tag was already present at startup.
-        await self.bot.wait_until_ready()
+
         forum = self.bot.get_channel(FORUM_CHANNEL_ID)
         if forum is None:
             try:
@@ -438,6 +440,14 @@ class StreakCog(commands.Cog):
                     await self._pin_for_seven_days(starter)
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             log.exception("Could not reconcile tagged streak forum posts")
+
+    async def cog_load(self) -> None:
+        self.unpin_due_messages.start()
+        # Extension loading can happen inside setup_hook, before login. Do not
+        # await wait_until_ready here: that would block setup_hook itself.
+        self._startup_reconcile_task = asyncio.create_task(
+            self._startup_reconcile(), name="streak-startup-reconcile"
+        )
 
 
 async def setup(bot: commands.Bot) -> None:
