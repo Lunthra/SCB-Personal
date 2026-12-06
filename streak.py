@@ -171,6 +171,21 @@ class StreakCog(commands.Cog):
         normalized = content.replace(mention_token, "").strip(" \t\r\n.,:;!-*_`~")
         return not normalized or normalized.casefold() == MARKER_TEXT
 
+    @classmethod
+    def _is_streak_ping_message(cls, message: discord.Message) -> bool:
+        """Accept a role ping with optional short text (e.g. ``test @role:``)."""
+        if cls._contains_role_mention(message):
+            return True
+        content = message.content.strip()
+        if not content:
+            return False
+        # Discord can omit role_mentions when the bot lacks message content
+        # intent. Still recognize the visible configured role mention token.
+        role_token = f"<@&{STREAK_UPDATE_ROLE_ID}>"
+        if role_token not in content and f"@Streak Update".casefold() not in content.casefold():
+            return False
+        return True
+
     async def _pin_for_seven_days(self, message: discord.Message) -> None:
         """Pin once, persist the deadline, and ensure one local timer exists."""
         now = datetime.now(timezone.utc).timestamp()
@@ -266,14 +281,14 @@ class StreakCog(commands.Cog):
         await self.bot.wait_until_ready()
 
     async def _previous_relevant_message(self, message: discord.Message) -> Optional[discord.Message]:
-        """Find the closest earlier message by this author with actual content."""
+        """Find the closest earlier non-marker post in this same thread."""
         if not isinstance(message.channel, discord.Thread):
             return None
         try:
             async for earlier in message.channel.history(
                 limit=50, before=message, oldest_first=False
             ):
-                if earlier.author.id != message.author.id or earlier.author.bot:
+                if earlier.author.bot:
                     continue
                 if self._contains_marker_only(earlier):
                     continue
@@ -289,7 +304,7 @@ class StreakCog(commands.Cog):
         if not isinstance(message.author, discord.Member) or message.author.bot:
             return
 
-        role_mentioned = self._contains_role_mention(message)
+        role_mentioned = self._is_streak_ping_message(message)
         if role_mentioned and not self._is_exempt(message.author):
             # New posts claim the daily allowance; an edit to add a mention
             # claims it too. Existing mentions are only reprocessed after a
@@ -305,7 +320,12 @@ class StreakCog(commands.Cog):
                     return
 
         if role_mentioned:
-            target = message
+            # When the ping is in a follow-up, pin the member's immediately
+            # preceding progress post. If they tagged their own progress
+            # message directly, use that message itself.
+            target = await self._previous_relevant_message(message)
+            if target is None:
+                target = message
         elif self._contains_marker_only(message):
             target = await self._previous_relevant_message(message)
         else:
@@ -321,8 +341,8 @@ class StreakCog(commands.Cog):
     @commands.Cog.listener("on_message_edit")
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
         # Only a newly added role mention consumes allowance and triggers work.
-        before_has_role = self._contains_role_mention(before)
-        after_has_role = self._contains_role_mention(after)
+        before_has_role = self._is_streak_ping_message(before)
+        after_has_role = self._is_streak_ping_message(after)
         if after_has_role and not before_has_role:
             await self._process_streak_message(after, edited=True)
         elif not after_has_role and self._contains_marker_only(after):
