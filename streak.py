@@ -20,7 +20,8 @@ from discord.ext import commands, tasks
 log = logging.getLogger(__name__)
 
 # Server-specific settings
-FORUM_CHANNEL_ID = 1579110295274655815
+# This is the target forum THREAD ID (not its parent forum channel ID).
+STREAK_THREAD_ID = 1579110295274655815
 STREAK_UPDATE_ROLE_ID = 1579106562050629632
 MODERATOR_ROLE_IDS = frozenset({
     1470729054477881387,
@@ -37,10 +38,6 @@ TIMEZONE = ZoneInfo("Asia/Kolkata")
 PIN_DURATION = timedelta(days=7)
 DATABASE_PATH = Path(__file__).resolve().with_name("streak.sqlite3")
 MARKER_TEXT = "streak update"
-# Discord forum tags have their own snowflake IDs. Configure this from the
-# forum's tag editor if you want an exact ID match; by default matching uses
-# the forum tag name, independent of capitalization.
-STREAK_FORUM_TAG_ID: Optional[int] = None
 
 
 class StreakCog(commands.Cog):
@@ -98,7 +95,7 @@ class StreakCog(commands.Cog):
                         """INSERT OR IGNORE INTO daily_mentions
                            (forum_id, user_id, local_date, message_id)
                            VALUES (?, ?, ?, ?)""",
-                        (FORUM_CHANNEL_ID, message.author.id, local_date, message.id),
+                        (STREAK_THREAD_ID, message.author.id, local_date, message.id),
                     )
                     return cursor.rowcount == 1
             except sqlite3.Error:
@@ -148,7 +145,7 @@ class StreakCog(commands.Cog):
 
     @staticmethod
     def _is_streak_thread(channel: discord.abc.GuildChannel) -> bool:
-        return isinstance(channel, discord.Thread) and channel.parent_id == FORUM_CHANNEL_ID
+        return isinstance(channel, discord.Thread) and channel.id == STREAK_THREAD_ID
 
     @staticmethod
     def _is_exempt(member: discord.Member) -> bool:
@@ -207,7 +204,7 @@ class StreakCog(commands.Cog):
                     else:
                         log.info(
                             "Streak pin requested: forum=%s thread=%s message=%s already_pinned=%s",
-                            FORUM_CHANNEL_ID,
+                            STREAK_THREAD_ID,
                             getattr(message.channel, "id", None),
                             message.id,
                             message.pinned,
@@ -328,12 +325,6 @@ class StreakCog(commands.Cog):
             if not already_claimed and not await self._claim_daily_mention(message):
                 await self._warn_and_remove_role_ping(message)
                 return
-        elif role_mentioned and edited and not self._is_exempt(message.author):
-            if not await self._has_daily_claim(message.id):
-                if not await self._claim_daily_mention(message):
-                    await self._warn_and_remove_role_ping(message)
-                    return
-
         if role_mentioned:
             # When the ping is in a follow-up, pin the member's immediately
             # preceding progress post. If they tagged their own progress
@@ -357,22 +348,6 @@ class StreakCog(commands.Cog):
 
     @commands.Cog.listener("on_message")
     async def on_message(self, message: discord.Message) -> None:
-        # Forum starter messages are also sent through on_message. This covers
-        # a starter created with the Streak Update forum tag even when Discord's
-        # thread-create payload arrives before the tag metadata is populated.
-        if (
-            isinstance(message.channel, discord.Thread)
-            and message.channel.parent_id == FORUM_CHANNEL_ID
-            and message.id == message.channel.id
-            and await self._has_streak_forum_tag(message.channel)
-        ):
-            log.info(
-                "Streak forum tag detected on starter thread=%s message=%s",
-                message.channel.id,
-                message.id,
-            )
-            await self._pin_for_seven_days(message)
-            return
         await self._process_streak_message(message)
 
     @commands.Cog.listener("on_message_edit")
@@ -386,62 +361,8 @@ class StreakCog(commands.Cog):
             # A marker-only follow-up can also be corrected by edit.
             await self._process_streak_message(after, edited=True)
 
-    @commands.Cog.listener("on_thread_update")
-    async def on_thread_update(self, before: discord.Thread, after: discord.Thread) -> None:
-        if after.parent_id != FORUM_CHANNEL_ID:
-            return
-        old_ids = {tag.id for tag in getattr(before, "applied_tags", ())}
-        new_ids = {tag.id for tag in getattr(after, "applied_tags", ())}
-        if old_ids == new_ids or not await self._has_streak_forum_tag(after):
-            return
-        log.info("Streak forum tag added to thread=%s; pinning starter", after.id)
-        try:
-            starter = await after.fetch_message(after.id)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            log.exception("Could not fetch starter message for forum thread %s", after.id)
-            return
-        await self._pin_for_seven_days(starter)
-
-    async def _has_streak_forum_tag(self, thread: discord.Thread) -> bool:
-        """Match applied tag IDs against the parent forum's tag definitions."""
-        tags = getattr(thread, "applied_tags", ())
-        if STREAK_FORUM_TAG_ID is not None:
-            return any(tag.id == STREAK_FORUM_TAG_ID for tag in tags)
-        parent = thread.parent
-        if parent is None:
-            try:
-                parent = await self.bot.fetch_channel(FORUM_CHANNEL_ID)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                log.exception("Could not resolve forum tags for thread %s", thread.id)
-                return False
-        applied_ids = {tag.id for tag in tags}
-        return any(
-            tag.id in applied_ids and tag.name.strip().casefold() == MARKER_TEXT
-            for tag in getattr(parent, "available_tags", ())
-        )
-
-    @commands.Cog.listener("on_thread_create")
-    async def on_thread_create(self, thread: discord.Thread) -> None:
-        """Pin a forum starter immediately when created with the streak tag."""
-        if thread.parent_id != FORUM_CHANNEL_ID or not await self._has_streak_forum_tag(thread):
-            return
-        try:
-            starter = await thread.fetch_message(thread.id)
-        except discord.NotFound:
-            # The starter may not be visible immediately after thread create.
-            await asyncio.sleep(1)
-            try:
-                starter = await thread.fetch_message(thread.id)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                log.exception("Could not fetch tagged forum starter %s", thread.id)
-                return
-        except (discord.Forbidden, discord.HTTPException):
-            log.exception("Could not fetch tagged forum starter %s", thread.id)
-            return
-        await self._pin_for_seven_days(starter)
-
     async def _startup_reconcile(self) -> None:
-        """Wait for login, then restore timers and inspect tagged forum posts."""
+        """Wait for login, then restore persisted unpin timers."""
         await self.bot.wait_until_ready()
 
         # Restore persisted unpin jobs only after the client is connected.
@@ -452,29 +373,6 @@ class StreakCog(commands.Cog):
                 ).fetchall()
         for message_id, channel_id, deadline in rows:
             self._schedule_unpin(int(message_id), int(channel_id), float(deadline))
-
-        forum = self.bot.get_channel(FORUM_CHANNEL_ID)
-        if forum is None:
-            try:
-                forum = await self.bot.fetch_channel(FORUM_CHANNEL_ID)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                log.exception("Could not access configured streak forum %s", FORUM_CHANNEL_ID)
-                return
-        if not isinstance(forum, discord.ForumChannel):
-            log.error("Configured streak channel %s is not a forum channel", FORUM_CHANNEL_ID)
-            return
-        try:
-            for thread in forum.threads:
-                if await self._has_streak_forum_tag(thread):
-                    starter = await thread.fetch_message(thread.id)
-                    await self._pin_for_seven_days(starter)
-            # Fetch active threads too; forum.threads cache may be incomplete.
-            async for thread in forum.archived_threads(limit=100, private=False):
-                if await self._has_streak_forum_tag(thread):
-                    starter = await thread.fetch_message(thread.id)
-                    await self._pin_for_seven_days(starter)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            log.exception("Could not reconcile tagged streak forum posts")
 
     async def cog_load(self) -> None:
         self.unpin_due_messages.start()
