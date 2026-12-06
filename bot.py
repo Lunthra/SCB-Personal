@@ -175,6 +175,7 @@ bot = commands.Bot(
 async def setup_hook():
     await bot.load_extension("ticket")
     await bot.load_extension("fun")
+    await bot.load_extension("streak")
 
     guild = discord.Object(id=GUILD_ID)
 
