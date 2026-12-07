@@ -22,7 +22,7 @@ from discord.ext import commands
 
 DATA_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(DATA_DIR, "wyr.db")
-EMBED_COLOR = discord.Color(0xFFA94D)
+EMBED_COLOR = discord.Color(0x9B59B6)
 MAX_DURATION_HOURS = 24 * 7
 MAX_SCHEDULE_HOURS = 24 * 365
 
@@ -41,13 +41,39 @@ def _init_db():
             channel_id INTEGER NOT NULL,
             due_at REAL NOT NULL,
             title TEXT NOT NULL,
-            option_a TEXT NOT NULL,
-            option_b TEXT NOT NULL,
-            discussion TEXT,
+            question TEXT NOT NULL DEFAULT '',
             image_url TEXT,
             duration_hours INTEGER NOT NULL,
             created_by INTEGER NOT NULL
         )""")
+        # Upgrade and slim scheduled entries created by the earlier WYR draft.
+        columns = {row[1] for row in db.execute("PRAGMA table_info(pending_questions)")}
+        if "option_a" in columns:
+            question_expression = (
+                "COALESCE(NULLIF(question, ''), "
+                "'Would you rather ' || option_a || ' or ' || option_b || '?')"
+                if "question" in columns
+                else "'Would you rather ' || option_a || ' or ' || option_b || '?'"
+            )
+            db.execute("""CREATE TABLE pending_questions_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                due_at REAL NOT NULL,
+                title TEXT NOT NULL,
+                question TEXT NOT NULL,
+                image_url TEXT,
+                duration_hours INTEGER NOT NULL,
+                created_by INTEGER NOT NULL
+            )""")
+            db.execute(f"""INSERT INTO pending_questions_new
+                (id, guild_id, channel_id, due_at, title, question, image_url, duration_hours, created_by)
+                SELECT id, guild_id, channel_id, due_at, title, {question_expression}, image_url, duration_hours, created_by
+                FROM pending_questions""")
+            db.execute("DROP TABLE pending_questions")
+            db.execute("ALTER TABLE pending_questions_new RENAME TO pending_questions")
+        elif "question" not in columns:
+            db.execute("ALTER TABLE pending_questions ADD COLUMN question TEXT NOT NULL DEFAULT ''")
         db.execute("""CREATE TABLE IF NOT EXISTS wyr_config (
             guild_id INTEGER PRIMARY KEY,
             default_channel_id INTEGER
@@ -66,11 +92,11 @@ def _set_config(guild_id: int, channel_id: int):
             ON CONFLICT(guild_id) DO UPDATE SET default_channel_id = excluded.default_channel_id""", (guild_id, channel_id))
 
 
-def _insert_question(guild_id, channel_id, due_at, title, option_a, option_b, discussion, image_url, duration_hours, created_by):
+def _insert_question(guild_id, channel_id, due_at, title, question, image_url, duration_hours, created_by):
     with _connect() as db:
         cur = db.execute("""INSERT INTO pending_questions
-            (guild_id, channel_id, due_at, title, option_a, option_b, discussion, image_url, duration_hours, created_by)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (guild_id, channel_id, due_at, title, option_a, option_b, discussion, image_url, duration_hours, created_by))
+            (guild_id, channel_id, due_at, title, question, image_url, duration_hours, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""", (guild_id, channel_id, due_at, title, question, image_url, duration_hours, created_by))
         return cur.lastrowid
 
 
@@ -93,7 +119,7 @@ def _delete_question(question_id):
 
 def _update_question(question_id, values):
     with _connect() as db:
-        db.execute("""UPDATE pending_questions SET title=?, option_a=?, option_b=?, discussion=?, image_url=?, duration_hours=?
+        db.execute("""UPDATE pending_questions SET title=?, question=?, image_url=?, duration_hours=?
             WHERE id=?""", (*values, question_id))
 
 
@@ -115,14 +141,13 @@ def _auto_archive_minutes(duration_hours: int) -> int:
 
 
 def _build_embed(row):
-    embed = discord.Embed(title=row["title"], color=EMBED_COLOR)
-    embed.add_field(name="OPTION A", value=row["option_a"], inline=False)
-    embed.add_field(name="OPTION B", value=row["option_b"], inline=False)
-    if row["discussion"]:
-        embed.add_field(name="DISCUSSION", value=row["discussion"], inline=False)
+    embed = discord.Embed(
+        title=row["title"],
+        description=row["question"],
+        color=EMBED_COLOR,
+    )
     if row["image_url"]:
         embed.set_image(url=row["image_url"])
-    embed.set_footer(text=f"Discussion open for {row['duration_hours']} hour(s)")
     return embed
 
 
@@ -151,9 +176,7 @@ async def _publish(bot: commands.Bot, row):
 
 class WyrEditModal(discord.ui.Modal, title="Edit scheduled WYR"):
     title_text = discord.ui.TextInput(label="Question title", max_length=256)
-    option_a = discord.ui.TextInput(label="Option A", style=discord.TextStyle.paragraph, max_length=1000)
-    option_b = discord.ui.TextInput(label="Option B", style=discord.TextStyle.paragraph, max_length=1000)
-    discussion = discord.ui.TextInput(label="Discussion prompt (optional)", required=False, max_length=1000)
+    question = discord.ui.TextInput(label="Full Would You Rather question", style=discord.TextStyle.paragraph, max_length=2000)
     image_url = discord.ui.TextInput(label="Image URL (optional)", required=False, max_length=500)
 
     def __init__(self, cog, row):
@@ -162,15 +185,13 @@ class WyrEditModal(discord.ui.Modal, title="Edit scheduled WYR"):
         self.question_id = row["id"]
         self.duration_hours = row["duration_hours"]
         self.title_text.default = row["title"]
-        self.option_a.default = row["option_a"]
-        self.option_b.default = row["option_b"]
-        self.discussion.default = row["discussion"] or ""
+        self.question.default = row["question"]
         self.image_url.default = row["image_url"] or ""
 
     async def on_submit(self, interaction: discord.Interaction):
         _update_question(self.question_id, (
-            self.title_text.value.strip(), self.option_a.value.strip(), self.option_b.value.strip(),
-            self.discussion.value.strip() or None, self.image_url.value.strip() or None, self.duration_hours,
+            self.title_text.value.strip(), self.question.value.strip(),
+            self.image_url.value.strip() or None, self.duration_hours,
         ))
         await interaction.response.send_message(f"Updated scheduled WYR #{self.question_id}.", ephemeral=True)
 
@@ -213,11 +234,11 @@ class WyrCog(commands.Cog):
         return True
 
     @wyr.command(name="create", description="Publish a WYR question now or schedule it")
-    @app_commands.describe(title="Question/title shown in the embed", option_a="First choice", option_b="Second choice",
-        image="Optional image upload", discussion="Optional prompt for the thread", destination="Test channel or another destination; defaults to configured channel",
+    @app_commands.describe(title="Short title shown above the question", question="The complete Would You Rather question, including both choices",
+        image="Optional image upload", destination="Test channel or another destination; defaults to configured channel",
         publish_at="Optional local server time as YYYY-MM-DD HH:MM", duration_hours="How many hours the discussion stays open")
-    async def create(self, interaction: discord.Interaction, title: str, option_a: str, option_b: str,
-        image: Optional[discord.Attachment] = None, discussion: Optional[str] = None,
+    async def create(self, interaction: discord.Interaction, title: str, question: str,
+        image: Optional[discord.Attachment] = None,
         destination: Optional[discord.TextChannel] = None, publish_at: Optional[str] = None,
         duration_hours: app_commands.Range[int, 1, MAX_DURATION_HOURS] = 48):
         if not await self._admin_check(interaction):
@@ -233,8 +254,7 @@ class WyrCog(commands.Cog):
             await interaction.response.send_message("The attachment must be an image.", ephemeral=True)
             return
         # Download-free URL only; Discord attachment CDN hosts the uploaded image.
-        row = {"title": title.strip(), "option_a": option_a.strip(), "option_b": option_b.strip(),
-               "discussion": discussion.strip() if discussion else None,
+        row = {"title": title.strip(), "question": question.strip(),
                "image_url": image.url if image else None, "duration_hours": duration_hours}
         due_at = time.time()
         if publish_at:
@@ -256,8 +276,8 @@ class WyrCog(commands.Cog):
                 return
             await interaction.followup.send(f"Published the WYR in {channel.mention}.", ephemeral=True)
             return
-        question_id = _insert_question(interaction.guild_id, channel.id, due_at, row["title"], row["option_a"],
-            row["option_b"], row["discussion"], row["image_url"], duration_hours, interaction.user.id)
+        question_id = _insert_question(interaction.guild_id, channel.id, due_at, row["title"], row["question"],
+            row["image_url"], duration_hours, interaction.user.id)
         await interaction.response.send_message(f"Scheduled WYR #{question_id} for {scheduled:%Y-%m-%d %H:%M} UTC in {channel.mention}.", ephemeral=True)
 
     @wyr.command(name="poll", description="Create an independent native Discord poll")
