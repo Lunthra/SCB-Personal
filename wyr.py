@@ -25,8 +25,17 @@ DATA_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(DATA_DIR, "wyr.db")
 EMBED_COLOR = discord.Color(0x9B59B6)
 LOCAL_TIMEZONE = ZoneInfo("Asia/Kolkata")
+DESTINATION_CHANNEL_ID = 1534379398877155541
+ANNOUNCEMENT_ROLE_ID = 1501217452489572533
 MAX_DURATION_HOURS = 24 * 7
-MAX_SCHEDULE_HOURS = 24 * 365
+
+
+def _two_years_from_now():
+    now = datetime.now(LOCAL_TIMEZONE)
+    try:
+        return now.replace(year=now.year + 2)
+    except ValueError:  # Feb 29 two years before a non-leap year.
+        return now.replace(year=now.year + 2, month=2, day=28)
 
 
 def _connect():
@@ -76,22 +85,9 @@ def _init_db():
             db.execute("ALTER TABLE pending_questions_new RENAME TO pending_questions")
         elif "question" not in columns:
             db.execute("ALTER TABLE pending_questions ADD COLUMN question TEXT NOT NULL DEFAULT ''")
-        db.execute("""CREATE TABLE IF NOT EXISTS wyr_config (
-            guild_id INTEGER PRIMARY KEY,
-            default_channel_id INTEGER
-        )""")
-
-
-def _get_config(guild_id: int):
-    with _connect() as db:
-        row = db.execute("SELECT default_channel_id FROM wyr_config WHERE guild_id = ?", (guild_id,)).fetchone()
-    return row[0] if row else None
-
-
-def _set_config(guild_id: int, channel_id: int):
-    with _connect() as db:
-        db.execute("""INSERT INTO wyr_config (guild_id, default_channel_id) VALUES (?, ?)
-            ON CONFLICT(guild_id) DO UPDATE SET default_channel_id = excluded.default_channel_id""", (guild_id, channel_id))
+        # Channel and role IDs are fixed in code, so there is no permanent
+        # destination config to store in SQLite.
+        db.execute("DROP TABLE IF EXISTS wyr_config")
 
 
 def _insert_question(guild_id, channel_id, due_at, title, question, image_url, duration_hours, created_by):
@@ -121,7 +117,7 @@ def _delete_question(question_id):
 
 def _update_question(question_id, values):
     with _connect() as db:
-        db.execute("""UPDATE pending_questions SET title=?, question=?, image_url=?, duration_hours=?
+        db.execute("""UPDATE pending_questions SET title=?, question=?, image_url=?
             WHERE id=?""", (*values, question_id))
 
 
@@ -129,17 +125,6 @@ def _clean_thread_name(title: str) -> str:
     title = re.sub(r"[^\w\- ]", "", title, flags=re.UNICODE).strip()
     title = re.sub(r"\s+", " ", title)
     return (f"WYR â€” {title}" if title else "Would You Rather discussion")[:100]
-
-
-def _auto_archive_minutes(duration_hours: int) -> int:
-    """Choose Discord's supported inactivity archive window for the duration."""
-    if duration_hours <= 1:
-        return 60
-    if duration_hours <= 24:
-        return 1440
-    if duration_hours <= 72:
-        return 4320
-    return 10080
 
 
 def _build_embed(row):
@@ -159,15 +144,24 @@ async def _publish(bot: commands.Bot, row):
         channel = await bot.fetch_channel(row["channel_id"])
     if not isinstance(channel, (discord.TextChannel, discord.Thread, discord.ForumChannel)):
         raise TypeError("The selected destination is not a text channel.")
+    role_mention = f" <@&{ANNOUNCEMENT_ROLE_ID}>"
+    allowed_roles = [discord.Object(id=ANNOUNCEMENT_ROLE_ID)]
     message = await channel.send(
-        content="@everyone",
+        content=f"@everyone{role_mention}",
         embed=_build_embed(row),
-        allowed_mentions=discord.AllowedMentions(everyone=True),
+        allowed_mentions=discord.AllowedMentions(
+            everyone=True,
+            roles=allowed_roles,
+            users=False,
+            replied_user=False,
+        ),
     )
     try:
         await message.create_thread(
             name=_clean_thread_name(row["title"]),
-            auto_archive_duration=_auto_archive_minutes(row["duration_hours"]),
+            # Discord's longest supported inactivity window is 7 days.
+            # The thread is never automatically locked or deleted.
+            auto_archive_duration=10080,
             reason="WYR discussion thread",
         )
     except (discord.Forbidden, discord.HTTPException):
@@ -185,7 +179,6 @@ class WyrEditModal(discord.ui.Modal, title="Edit scheduled WYR"):
         super().__init__()
         self.cog = cog
         self.question_id = row["id"]
-        self.duration_hours = row["duration_hours"]
         self.title_text.default = row["title"]
         self.question.default = row["question"]
         self.image_url.default = row["image_url"] or ""
@@ -193,7 +186,7 @@ class WyrEditModal(discord.ui.Modal, title="Edit scheduled WYR"):
     async def on_submit(self, interaction: discord.Interaction):
         _update_question(self.question_id, (
             self.title_text.value.strip(), self.question.value.strip(),
-            self.image_url.value.strip() or None, self.duration_hours,
+            self.image_url.value.strip() or None,
         ))
         await interaction.response.send_message(f"Updated scheduled WYR #{self.question_id}.", ephemeral=True)
 
@@ -237,27 +230,30 @@ class WyrCog(commands.Cog):
 
     @wyr.command(name="create", description="Publish a WYR question now or schedule it")
     @app_commands.describe(title="Short title shown above the question", question="The complete Would You Rather question, including both choices",
-        image="Optional image upload", destination="Test channel or another destination; defaults to configured channel",
-        publish_at="Optional India time (IST): YYYY-MM-DD HH:MM", duration_hours="How many hours the discussion stays open")
+        image="Optional image upload", publish_at="Optional India time (IST): YYYY-MM-DD HH:MM")
     async def create(self, interaction: discord.Interaction, title: str, question: str,
         image: Optional[discord.Attachment] = None,
-        destination: Optional[discord.TextChannel] = None, publish_at: Optional[str] = None,
-        duration_hours: app_commands.Range[int, 1, MAX_DURATION_HOURS] = 48):
+        publish_at: Optional[str] = None):
         if not await self._admin_check(interaction):
             return
-        channel = destination
+        channel = interaction.guild.get_channel(DESTINATION_CHANNEL_ID)
         if channel is None:
-            configured = _get_config(interaction.guild_id)
-            channel = interaction.guild.get_channel(configured) if configured else interaction.channel
-        if not isinstance(channel, discord.TextChannel):
-            await interaction.response.send_message("Choose a text channel for publication.", ephemeral=True)
+            try:
+                channel = await self.bot.fetch_channel(DESTINATION_CHANNEL_ID)
+            except discord.HTTPException:
+                channel = None
+        if not isinstance(channel, discord.TextChannel) or channel.guild.id != interaction.guild_id:
+            await interaction.response.send_message(
+                "The fixed WYR destination channel is unavailable in this server. Check its configured ID.",
+                ephemeral=True,
+            )
             return
         if image is not None and image.content_type and not image.content_type.startswith("image/"):
             await interaction.response.send_message("The attachment must be an image.", ephemeral=True)
             return
         # Download-free URL only; Discord attachment CDN hosts the uploaded image.
         row = {"title": title.strip(), "question": question.strip(),
-               "image_url": image.url if image else None, "duration_hours": duration_hours}
+               "image_url": image.url if image else None}
         due_at = time.time()
         if publish_at:
             try:
@@ -266,35 +262,42 @@ class WyrCog(commands.Cog):
                 await interaction.response.send_message("Use India time in `YYYY-MM-DD HH:MM` format (IST).", ephemeral=True)
                 return
             due_at = scheduled.timestamp()
-            if due_at <= time.time() or due_at > time.time() + MAX_SCHEDULE_HOURS * 3600:
-                await interaction.response.send_message("Choose a future time within one year.", ephemeral=True)
+            if due_at <= time.time() or scheduled > _two_years_from_now():
+                await interaction.response.send_message("Choose a future time within two years.", ephemeral=True)
                 return
         if due_at <= time.time():
             try:
                 await interaction.response.defer(ephemeral=True, thinking=True)
-                await _publish(self.bot, {**row, "channel_id": channel.id})
+                await _publish(self.bot, {**row, "channel_id": channel.id, "guild_id": interaction.guild_id})
             except (discord.HTTPException, TypeError) as error:
                 await interaction.followup.send(f"Could not publish the WYR: {error}", ephemeral=True)
                 return
             await interaction.followup.send(f"Published the WYR in {channel.mention}.", ephemeral=True)
             return
         question_id = _insert_question(interaction.guild_id, channel.id, due_at, row["title"], row["question"],
-            row["image_url"], duration_hours, interaction.user.id)
+            row["image_url"], MAX_DURATION_HOURS, interaction.user.id)
         await interaction.response.send_message(
             f"Scheduled WYR #{question_id} for {scheduled:%Y-%m-%d %H:%M} IST in {channel.mention}.",
             ephemeral=True,
         )
 
     @wyr.command(name="poll", description="Create an independent native Discord poll")
-    @app_commands.describe(question="Poll question", option_a="Choice A", option_b="Choice B", destination="Channel to post in", duration_hours="Poll duration")
+    @app_commands.describe(question="Poll question", option_a="Choice A", option_b="Choice B", duration_hours="Poll duration")
     async def poll(self, interaction: discord.Interaction, question: str, option_a: str, option_b: str,
-                   destination: Optional[discord.TextChannel] = None,
                    duration_hours: app_commands.Range[int, 1, MAX_DURATION_HOURS] = 48):
         if not await self._admin_check(interaction):
             return
-        channel = destination or interaction.channel
-        if not isinstance(channel, discord.TextChannel):
-            await interaction.response.send_message("Choose a text channel.", ephemeral=True)
+        channel = interaction.guild.get_channel(DESTINATION_CHANNEL_ID)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(DESTINATION_CHANNEL_ID)
+            except discord.HTTPException:
+                channel = None
+        if not isinstance(channel, discord.TextChannel) or channel.guild.id != interaction.guild_id:
+            await interaction.response.send_message(
+                "The fixed WYR destination channel is unavailable in this server. Check its configured ID.",
+                ephemeral=True,
+            )
             return
         try:
             poll = discord.Poll(question=question, duration=timedelta(hours=duration_hours))
@@ -349,14 +352,6 @@ class WyrCog(commands.Cog):
             return
         await thread.edit(archived=True, locked=True, reason=f"WYR discussion ended by {interaction.user}")
         await interaction.response.send_message(f"Ended and archived {thread.mention}.", ephemeral=True)
-
-    @wyr.command(name="set_default_channel", description="Save the future permanent WYR channel")
-    async def set_default_channel(self, interaction: discord.Interaction, channel: discord.TextChannel):
-        if not await self._admin_check(interaction):
-            return
-        _set_config(interaction.guild_id, channel.id)
-        await interaction.response.send_message(f"Default WYR channel set to {channel.mention}.", ephemeral=True)
-
 
 def _all_questions_for_all_guilds():
     with _connect() as db:
