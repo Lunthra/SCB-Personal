@@ -12,7 +12,8 @@ import os
 import re
 import sqlite3
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from typing import Optional
 
 import discord
@@ -23,6 +24,7 @@ from discord.ext import commands
 DATA_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(DATA_DIR, "wyr.db")
 EMBED_COLOR = discord.Color(0x9B59B6)
+LOCAL_TIMEZONE = ZoneInfo("Asia/Kolkata")
 MAX_DURATION_HOURS = 24 * 7
 MAX_SCHEDULE_HOURS = 24 * 365
 
@@ -126,7 +128,7 @@ def _update_question(question_id, values):
 def _clean_thread_name(title: str) -> str:
     title = re.sub(r"[^\w\- ]", "", title, flags=re.UNICODE).strip()
     title = re.sub(r"\s+", " ", title)
-    return (f"WYR — {title}" if title else "Would You Rather discussion")[:100]
+    return (f"WYR â€” {title}" if title else "Would You Rather discussion")[:100]
 
 
 def _auto_archive_minutes(duration_hours: int) -> int:
@@ -236,7 +238,7 @@ class WyrCog(commands.Cog):
     @wyr.command(name="create", description="Publish a WYR question now or schedule it")
     @app_commands.describe(title="Short title shown above the question", question="The complete Would You Rather question, including both choices",
         image="Optional image upload", destination="Test channel or another destination; defaults to configured channel",
-        publish_at="Optional local server time as YYYY-MM-DD HH:MM", duration_hours="How many hours the discussion stays open")
+        publish_at="Optional India time (IST): YYYY-MM-DD HH:MM", duration_hours="How many hours the discussion stays open")
     async def create(self, interaction: discord.Interaction, title: str, question: str,
         image: Optional[discord.Attachment] = None,
         destination: Optional[discord.TextChannel] = None, publish_at: Optional[str] = None,
@@ -259,9 +261,9 @@ class WyrCog(commands.Cog):
         due_at = time.time()
         if publish_at:
             try:
-                scheduled = datetime.strptime(publish_at, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+                scheduled = datetime.strptime(publish_at, "%Y-%m-%d %H:%M").replace(tzinfo=LOCAL_TIMEZONE)
             except ValueError:
-                await interaction.response.send_message("Use `YYYY-MM-DD HH:MM` in UTC.", ephemeral=True)
+                await interaction.response.send_message("Use India time in `YYYY-MM-DD HH:MM` format (IST).", ephemeral=True)
                 return
             due_at = scheduled.timestamp()
             if due_at <= time.time() or due_at > time.time() + MAX_SCHEDULE_HOURS * 3600:
@@ -278,7 +280,10 @@ class WyrCog(commands.Cog):
             return
         question_id = _insert_question(interaction.guild_id, channel.id, due_at, row["title"], row["question"],
             row["image_url"], duration_hours, interaction.user.id)
-        await interaction.response.send_message(f"Scheduled WYR #{question_id} for {scheduled:%Y-%m-%d %H:%M} UTC in {channel.mention}.", ephemeral=True)
+        await interaction.response.send_message(
+            f"Scheduled WYR #{question_id} for {scheduled:%Y-%m-%d %H:%M} IST in {channel.mention}.",
+            ephemeral=True,
+        )
 
     @wyr.command(name="poll", description="Create an independent native Discord poll")
     @app_commands.describe(question="Poll question", option_a="Choice A", option_b="Choice B", destination="Channel to post in", duration_hours="Poll duration")
@@ -310,7 +315,7 @@ class WyrCog(commands.Cog):
         if not rows:
             await interaction.response.send_message("No WYR questions are scheduled.", ephemeral=True)
             return
-        lines = [f"`#{r['id']}` · <t:{int(r['due_at'])}:f> · <#{r['channel_id']}> · {r['title']}" for r in rows]
+        lines = [f"`#{r['id']}` Â· <t:{int(r['due_at'])}:f> Â· <#{r['channel_id']}> Â· {r['title']}" for r in rows]
         await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
 
     @wyr.command(name="edit", description="Edit a scheduled WYR question")
@@ -362,3 +367,4 @@ def _all_questions_for_all_guilds():
 async def setup(bot: commands.Bot):
     # The main bot copies global commands to its configured guild and syncs it.
     await bot.add_cog(WyrCog(bot))
+
