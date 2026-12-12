@@ -36,6 +36,8 @@ from discord.ext import commands, tasks
 GUILD_ID = 1459779308884197588
 LOCAL_TIMEZONE = ZoneInfo("Asia/Kolkata")
 MESSAGE_LIMIT = 2000
+SEND_AUDIT_RETENTION_SECONDS = 12 * 60 * 60
+SEND_AUDIT_DISPLAY_LIMIT = 25
 
 
 _ROLE_MENTION_RE = re.compile(r"<@&(\d+)>")
@@ -120,6 +122,83 @@ def _initialize_database() -> None:
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_time_capsules_due "
             "ON time_capsules(status, deliver_at)"
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS send_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                username TEXT NOT NULL,
+                invocation_channel_id INTEGER,
+                destination_channel_id INTEGER NOT NULL,
+                destination_channel_name TEXT NOT NULL,
+                message_id INTEGER,
+                sent_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_send_audit_expiry "
+            "ON send_audit(expires_at)"
+        )
+        _cleanup_expired_send_audit(connection)
+
+
+
+def _cleanup_expired_send_audit(connection: sqlite3.Connection | None = None) -> None:
+    """Delete send audit rows 12 hours after their individual send time."""
+    now = datetime.now(timezone.utc).timestamp()
+    if connection is not None:
+        connection.execute(
+            "DELETE FROM send_audit WHERE expires_at <= ?",
+            (now,),
+        )
+        return
+
+    with _connect() as db:
+        db.execute(
+            "DELETE FROM send_audit WHERE expires_at <= ?",
+            (now,),
+        )
+
+
+def _record_send_audit(
+    *,
+    guild_id: int,
+    user_id: int,
+    username: str,
+    invocation_channel_id: int | None,
+    destination_channel_id: int,
+    destination_channel_name: str,
+    message_id: int | None,
+) -> None:
+    """Record successful /send use without storing the message content."""
+    sent_at = datetime.now(timezone.utc).timestamp()
+    expires_at = sent_at + SEND_AUDIT_RETENTION_SECONDS
+
+    with _connect() as connection:
+        _cleanup_expired_send_audit(connection)
+        connection.execute(
+            """
+            INSERT INTO send_audit (
+                guild_id, user_id, username,
+                invocation_channel_id, destination_channel_id,
+                destination_channel_name, message_id, sent_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                guild_id,
+                user_id,
+                username,
+                invocation_channel_id,
+                destination_channel_id,
+                destination_channel_name,
+                message_id,
+                sent_at,
+                expires_at,
+            ),
         )
 
 
@@ -336,7 +415,7 @@ class Fun(commands.Cog):
             return
 
         try:
-            await channel.send(
+            sent_message = await channel.send(
                 content=message,
                 allowed_mentions=_allowed_mentions_for(
                     interaction.user, channel, message
@@ -356,6 +435,20 @@ class Fun(commands.Cog):
                 ephemeral=True,
             )
             return
+
+        try:
+            _record_send_audit(
+                guild_id=interaction.guild_id,
+                user_id=interaction.user.id,
+                username=str(interaction.user),
+                invocation_channel_id=interaction.channel_id,
+                destination_channel_id=channel.id,
+                destination_channel_name=getattr(channel, "name", "unknown"),
+                message_id=getattr(locals().get("sent_message"), "id", None),
+            )
+        except sqlite3.Error as error:
+            # The public send already succeeded; keep that success intact.
+            print(f"Serie /send audit logging failed: {error}")
 
         await interaction.followup.send(
             f"Your message was sent to {channel.mention}.",
@@ -409,6 +502,78 @@ class Fun(commands.Cog):
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self._send_anonymous(interaction, destination, message)
+
+    @app_commands.command(
+        name="sendlogs",
+        description="View recent anonymous /send usage (server administrators only).",
+    )
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    async def sendlogs(self, interaction: discord.Interaction) -> None:
+        """Show who successfully used /send during the previous 12 hours."""
+        if interaction.guild is None or interaction.guild.id != GUILD_ID:
+            await interaction.response.send_message(
+                "This command is only available in the configured server.",
+                ephemeral=True,
+            )
+            return
+
+        member = interaction.user
+        if not isinstance(member, discord.Member) or not member.guild_permissions.administrator:
+            await interaction.response.send_message(
+                "You need the Administrator permission to view these logs.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            with _connect() as connection:
+                _cleanup_expired_send_audit(connection)
+                rows = connection.execute(
+                    """
+                    SELECT username, user_id, destination_channel_name,
+                           destination_channel_id, sent_at
+                    FROM send_audit
+                    WHERE guild_id = ?
+                    ORDER BY sent_at DESC
+                    LIMIT ?
+                    """,
+                    (interaction.guild.id, SEND_AUDIT_DISPLAY_LIMIT),
+                ).fetchall()
+        except sqlite3.Error as error:
+            print(f"Serie /sendlogs database error: {error}")
+            await interaction.response.send_message(
+                "I couldn't read the send audit database right now.",
+                ephemeral=True,
+            )
+            return
+
+        if not rows:
+            await interaction.response.send_message(
+                "There are no successful `/send` records from the last 12 hours.",
+                ephemeral=True,
+            )
+            return
+
+        lines = []
+        for row in rows:
+            sent_at = datetime.fromtimestamp(
+                float(row["sent_at"]), LOCAL_TIMEZONE
+            ).strftime("%d %b %Y, %I:%M:%S %p IST")
+            lines.append(
+                f"**{discord.utils.escape_markdown(row['username'])}** "
+                f"(<@{int(row['user_id'])}>)\n"
+                f"Destination: <#{int(row['destination_channel_id'])}> "
+                f"({discord.utils.escape_markdown(row['destination_channel_name'])})\n"
+                f"Used: {sent_at}"
+            )
+
+        output = "**Serie — Recent `/send` audit**\n" + "\n\n".join(lines)
+        await interaction.response.send_message(
+            output[:1900],
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @app_commands.command(
         name="timecapsule",
@@ -543,6 +708,11 @@ class Fun(commands.Cog):
 
     @tasks.loop(seconds=SCHEDULER_INTERVAL_SECONDS)
     async def time_capsule_scheduler(self) -> None:
+        try:
+            _cleanup_expired_send_audit()
+        except sqlite3.Error as error:
+            print(f"Serie send-audit cleanup failed: {error}")
+
         now_timestamp = datetime.now(timezone.utc).timestamp()
 
         try:
