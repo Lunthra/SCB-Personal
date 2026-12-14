@@ -304,12 +304,30 @@ class TicketCog(commands.Cog):
                 role=guild.get_role(rid)
                 if role: overwrites[role]=discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,manage_messages=True)
             with connect_db() as db:
-                db.execute("INSERT OR IGNORE INTO counters VALUES(?,?,0)",(guild.id,kind)); db.execute("UPDATE counters SET last_number=last_number+1 WHERE guild_id=? AND ticket_type=?",(guild.id,kind)); number=db.execute("SELECT last_number FROM counters WHERE guild_id=? AND ticket_type=?",(guild.id,kind)).fetchone()[0]
+                db.execute("INSERT OR IGNORE INTO counters VALUES(?,?,0)",(guild.id,kind))
+                # Reconcile a stale/reset counter with recorded tickets before
+                # reserving the next number for this ticket type.
+                db.execute(
+                    "UPDATE counters SET last_number=MAX(last_number,"
+                    "COALESCE((SELECT MAX(number) FROM tickets WHERE guild_id=? AND ticket_type=?),0))+1 "
+                    "WHERE guild_id=? AND ticket_type=?",
+                    (guild.id,kind,guild.id,kind),
+                )
+                number=db.execute("SELECT last_number FROM counters WHERE guild_id=? AND ticket_type=?",(guild.id,kind)).fetchone()[0]
                 try:
                     channel=await guild.create_text_channel(f"{kind}-{clean_name(member.display_name)}-{number:03d}",category=category,overwrites=overwrites,topic=f"{kind.title()} ticket #{number:03d}; owner {member.id}",reason=f"Ticket opened by {member} ({member.id})")
                 except discord.Forbidden: await interaction.response.send_message("I need Manage Channels and permission to view/send in the ticket category.",ephemeral=True); return
                 except discord.HTTPException as exc: await interaction.response.send_message(f"Discord couldn't create the ticket: {exc}",ephemeral=True); return
-                db.execute("INSERT INTO tickets(channel_id,guild_id,user_id,ticket_type,number,status) VALUES(?,?,?,?,?,'open')",(channel.id,guild.id,member.id,kind,number))
+                try:
+                    db.execute("INSERT INTO tickets(channel_id,guild_id,user_id,ticket_type,number,status) VALUES(?,?,?,?,?,'open')",(channel.id,guild.id,member.id,kind,number))
+                except sqlite3.IntegrityError as error:
+                    print(f"Ticket number collision for guild={guild.id} type={kind} number={number}: {error}")
+                    try:
+                        await channel.delete(reason="Ticket database rejected a duplicate number")
+                    except discord.HTTPException as delete_error:
+                        print(f"Could not remove orphan ticket channel {channel.id}: {delete_error}")
+                    await interaction.response.send_message("I couldn't finish creating the ticket because its number was already used. The number counter has been reconciled; please try again.",ephemeral=True)
+                    return
             report=kind=="report"
             embed=discord.Embed(title="🚩 Report Ticket" if report else "💡 Suggestion Ticket",description=(f"Hello {member.mention}. Describe the incident and include any relevant evidence. This channel is private to you and staff." if report else f"Hello {member.mention}! Share your suggestion below. Staff will review it soon."),color=discord.Color.orange() if report else discord.Color.green())
             embed.add_field(name="Ticket",value=f"{kind.title()} #{number:03d}",inline=True); embed.add_field(name="Opened by",value=member.mention,inline=True)
